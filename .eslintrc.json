@@ -1,7 +1,35 @@
 {
   "extends": ["airbnb-base", "prettier"],
-  "ignorePatterns": ["public/**"],
   "overrides": [
+    {
+      "files": ["public/**/*.js"],
+      "env": {
+        "browser": true,
+        "es2022": true
+      },
+      "parserOptions": {
+        "ecmaVersion": 2022,
+        "sourceType": "module"
+      },
+      "rules": {
+        "import/extensions": ["error", "always"],
+        "import/prefer-default-export": "off",
+        "no-use-before-define": [
+          "error",
+          {
+            "functions": false,
+            "variables": false
+          }
+        ],
+        "no-restricted-syntax": "off",
+        "no-param-reassign": [
+          "error",
+          {
+            "props": false
+          }
+        ]
+      }
+    },
     {
       "files": ["test/**/*.js"],
       "env": {
@@ -15,7 +43,17 @@
         "no-shadow": "off",
         "max-len": "off",
         "prefer-destructuring": "off",
-        "no-promise-executor-return": "off"
+        "no-promise-executor-return": "off",
+        "no-param-reassign": [
+          "error",
+          {
+            "props": false
+          }
+        ],
+        "import/extensions": "off"
+      },
+      "parserOptions": {
+        "ecmaVersion": 2022
       }
     }
   ]

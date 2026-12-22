@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- feat: new web app. A live dashboard with an hour meter per engine, one-tap
+  trip reset with undo, custom engine names, and light, dark and red
+  night-vision displays. Auto follows the boat's `environment.mode`
+- feat: works without an internet connection (no icons or fonts from a CDN)
+- feat: crew accounts can view hours and reset the trip on servers that support
+  per-route access; everything else stays admin-only
+- feat: `/engines` API that changes one engine or value at a time
+- fix: saving in the web app no longer rolls back hours counted since the page
+  was opened
+- fix: switching between revolutions and state keeps the logged hours
+- fix: an engine whose data goes silent is shown as stopped
+- fix: an unreadable `engines.json` is kept as `engines.json.corrupt`
+
 ## 1.7.0
 
 - feat: minimum report interval — runtime values are re-sent to Signal K at

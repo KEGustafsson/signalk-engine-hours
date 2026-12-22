@@ -34,6 +34,16 @@ describe('signalk-engine-hours plugin', function () {
     };
   }
 
+  function fakeRouter(routes) {
+    const router = {};
+    ['get', 'put', 'patch', 'delete'].forEach((method) => {
+      router[method] = (route, handler) => {
+        routes[`${method.toUpperCase()} ${route}`] = handler;
+      };
+    });
+    return router;
+  }
+
   beforeEach(async function () {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sk-engine-test-'));
     deltaCallback = null;
@@ -560,14 +570,7 @@ describe('signalk-engine-hours plugin', function () {
 
     beforeEach(function () {
       routes = {};
-      const router = {
-        get: (p, handler) => {
-          routes[`GET ${p}`] = handler;
-        },
-        put: (p, handler) => {
-          routes[`PUT ${p}`] = handler;
-        },
-      };
+      const router = fakeRouter(routes);
       plugin.start(defaultOptions);
       plugin.registerWithRouter(router);
     });
@@ -810,15 +813,7 @@ describe('signalk-engine-hours plugin', function () {
 
       // GET /hours after stop should return empty
       const localRoutes = {};
-      const router = {
-        get: (p, handler) => {
-          localRoutes[`GET ${p}`] = handler;
-        },
-        put: (p, handler) => {
-          localRoutes[`PUT ${p}`] = handler;
-        },
-      };
-      plugin.registerWithRouter(router);
+      plugin.registerWithRouter(fakeRouter(localRoutes));
       const res = { json: sinon.stub() };
       localRoutes['GET /hours']({}, res);
       const data = res.json.getCall(0).args[0];
@@ -869,14 +864,7 @@ describe('signalk-engine-hours plugin', function () {
 
     function registerRoutes() {
       routes = {};
-      plugin.registerWithRouter({
-        get: (p, handler) => {
-          routes[`GET ${p}`] = handler;
-        },
-        put: (p, handler) => {
-          routes[`PUT ${p}`] = handler;
-        },
-      });
+      plugin.registerWithRouter(fakeRouter(routes));
     }
 
     function getEngines() {
@@ -1155,14 +1143,7 @@ describe('signalk-engine-hours plugin', function () {
 
     it('publishes PUT edits immediately and drops removed engines', function () {
       const routes = {};
-      plugin.registerWithRouter({
-        get: (p, h) => {
-          routes[`GET ${p}`] = h;
-        },
-        put: (p, h) => {
-          routes[`PUT ${p}`] = h;
-        },
-      });
+      plugin.registerWithRouter(fakeRouter(routes));
       plugin.start({ ...defaultOptions, minReportInterval: 1 });
       stopEngineAt(60);
       deltaCallback(makeDelta('propulsion.port.revolutions', 0, ts(60)));
@@ -1196,5 +1177,249 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(periodic.length, 1);
       assert.equal(periodic[0].values[0].path, 'propulsion.main.runTime');
     });
+  });
+
+  describe('engine API', function () {
+    const MAIN = 'propulsion.main.revolutions';
+    let routes;
+
+    beforeEach(function () {
+      routes = {};
+      plugin.registerWithRouter(fakeRouter(routes));
+      plugin.start(defaultOptions);
+    });
+
+    // Calls a route and resolves with { status, body } once it has answered.
+    function call(route, { path: enginePath, body } = {}) {
+      return new Promise((resolve) => {
+        let status = 200;
+        const res = {
+          status(code) {
+            status = code;
+            return res;
+          },
+          json(payload) {
+            resolve({ status, body: JSON.parse(JSON.stringify(payload)) });
+          },
+        };
+        routes[route]({ params: { path: enginePath }, body }, res);
+      });
+    }
+
+    async function listed() {
+      return (await call('GET /engines')).body.engines;
+    }
+
+    function run(enginePath, seconds) {
+      deltaCallback(makeDelta(enginePath, 100, ts(0)));
+      deltaCallback(makeDelta(enginePath, 100, ts(seconds)));
+    }
+
+    it('lists engines with their live state', async function () {
+      app.getSelfPath.withArgs('environment.mode.value').returns('night');
+      run(MAIN, 60);
+      const { body } = await call('GET /engines');
+      assert.equal(body.mode, 'night');
+      assert.equal(body.updateRate, 60);
+      assert.deepEqual(body.engines, [
+        {
+          path: MAIN,
+          id: 'main',
+          name: null,
+          runTime: 60,
+          runTimeTrip: 60,
+          running: true,
+          lastRun: ts(60),
+        },
+      ]);
+    });
+
+    it('reports an engine as stopped once its data goes silent', async function () {
+      const clock = sinon.useFakeTimers({ now: baseMs, toFake: ['Date'] });
+      try {
+        run(MAIN, 60);
+        clock.tick(180 * 1000);
+        assert.equal((await listed())[0].running, true);
+        clock.tick(1);
+        assert.equal((await listed())[0].running, false);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it('resets the trip without touching the total', async function () {
+      run(MAIN, 60);
+      const { status, body } = await call('PUT /engines/:path/trip', {
+        path: MAIN,
+        body: { runTime: 0 },
+      });
+      assert.equal(status, 200);
+      assert.equal(body.previous, 60);
+      assert.equal(body.engine.runTimeTrip, 0);
+      assert.equal(body.engine.runTime, 60);
+      const { values } = app.handleMessage.lastCall.args[1].updates[0];
+      assert.deepEqual(
+        values.map((v) => v.value),
+        [60, 0],
+      );
+    });
+
+    it('changes only the fields sent, keeping hours accrued meanwhile', async function () {
+      run(MAIN, 60);
+      deltaCallback(makeDelta(MAIN, 100, ts(120)));
+      const { body } = await call('PATCH /engines/:path', {
+        path: MAIN,
+        body: { name: '  Main\nengine ' },
+      });
+      assert.equal(body.engine.name, 'Main engine');
+      assert.equal(body.engine.runTime, 120);
+
+      await call('PATCH /engines/:path', {
+        path: MAIN,
+        body: { runTime: 3600 },
+      });
+      const [engine] = await listed();
+      assert.equal(engine.runTime, 3600);
+      assert.equal(engine.runTimeTrip, 120);
+      assert.equal(engine.name, 'Main engine');
+    });
+
+    it('rejects invalid changes and unknown engines', async function () {
+      run(MAIN, 60);
+      const invalid = [
+        {},
+        undefined,
+        { runTime: -1 },
+        { runTime: '5' },
+        { runTimeTrip: null },
+        { name: 5 },
+      ];
+      const results = await Promise.all(
+        invalid.map((body) =>
+          call('PATCH /engines/:path', { path: MAIN, body }),
+        ),
+      );
+      results.forEach(({ status }) => assert.equal(status, 400));
+      const trip = await call('PUT /engines/:path/trip', {
+        path: MAIN,
+        body: {},
+      });
+      assert.equal(trip.status, 400);
+      const missing = await call('DELETE /engines/:path', { path: 'nope' });
+      assert.equal(missing.status, 404);
+      assert.equal((await listed())[0].runTime, 60);
+    });
+
+    it('removes one engine and leaves the others', async function () {
+      run(MAIN, 60);
+      run('propulsion.port.revolutions', 60);
+      await call('DELETE /engines/:path', { path: MAIN });
+      const left = await listed();
+      assert.deepEqual(
+        left.map((e) => e.id),
+        ['port'],
+      );
+    });
+
+    it('keeps names through a restart and a legacy PUT /hours', async function () {
+      run(MAIN, 60);
+      await call('PATCH /engines/:path', {
+        path: MAIN,
+        body: { name: 'Volvo' },
+      });
+      await new Promise((resolve) => {
+        const res = { status: () => res, send: resolve };
+        routes['PUT /hours'](
+          { body: { paths: [{ path: MAIN, runTime: 10, runTimeTrip: 0 }] } },
+          res,
+        );
+      });
+      assert.equal((await listed())[0].name, 'Volvo');
+      await plugin.stop();
+      plugin.start(defaultOptions);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal((await listed())[0].name, 'Volvo');
+    });
+
+    it('declares access levels where the server supports them', function () {
+      const declared = {};
+      const router = fakeRouter({});
+      router.access = (level) =>
+        Object.fromEntries(
+          ['get', 'put'].map((method) => [
+            method,
+            (route) => {
+              declared[`${method} ${route}`] = level;
+            },
+          ]),
+        );
+      plugin.registerWithRouter(router);
+      assert.deepEqual(declared, {
+        'get /engines': 'readonly',
+        'put /engines/:path/trip': 'readwrite',
+      });
+    });
+  });
+
+  describe('switching the monitored path', function () {
+    async function startWithStored(paths) {
+      await fs.writeFile(
+        path.join(tmpDir, 'engines.json'),
+        JSON.stringify({ engines: { paths } }),
+      );
+      plugin.start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    function hours() {
+      const routes = {};
+      plugin.registerWithRouter(fakeRouter(routes));
+      const res = { json: sinon.stub() };
+      routes['GET /hours']({}, res);
+      return res.json.firstCall.args[0].paths.map((p) => [p.path, p.runTime]);
+    }
+
+    it('carries the hours over', async function () {
+      await startWithStored([
+        { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
+      ]);
+      deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
+      deltaCallback(makeDelta('propulsion.main.state', 'started', ts(60)));
+      assert.deepEqual(hours(), [['propulsion.main.state', 560]]);
+    });
+
+    it('prefers an engine already stored under the new path', async function () {
+      await startWithStored([
+        { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
+        { path: 'propulsion.main.state', runTime: 7, runTimeTrip: 5 },
+      ]);
+      deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
+      assert.deepEqual(hours(), [
+        ['propulsion.main.revolutions', 500],
+        ['propulsion.main.state', 7],
+      ]);
+    });
+  });
+
+  it('keeps a copy of an unreadable engines file', async function () {
+    const file = path.join(tmpDir, 'engines.json');
+    await fs.writeFile(file, '{"engines": {"paths": [{"runTi');
+    plugin.start(defaultOptions);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(
+      await fs.readFile(`${file}.corrupt`, 'utf-8'),
+      '{"engines": {"paths": [{"runTi',
+    );
+  });
+
+  it('tells the admin UI what it is doing', async function () {
+    app.setPluginStatus = sinon.stub();
+    plugin.start(defaultOptions);
+    assert.match(app.setPluginStatus.lastCall.args[0], /^Waiting for engine/);
+    deltaCallback(makeDelta('propulsion.main.revolutions', 1, ts(0)));
+    assert.equal(
+      app.setPluginStatus.lastCall.args[0],
+      'Logging hours for main',
+    );
   });
 });

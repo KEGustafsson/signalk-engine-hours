@@ -1,277 +1,423 @@
-const url = window.location.origin + '/plugins/signalk-engine-hours/hours';
-const SECONDS_PER_HOUR = 3600;
-const ERROR_TIMEOUT_MS = 8000;
-const EDITABLE_FIELDS = ['runTime', 'runTimeTrip'];
-let jsonData = null;
-let isSaving = false;
-let isFetching = false;
+import {
+  getAccess,
+  getEngines,
+  removeEngine,
+  setTrip,
+  updateEngine,
+} from './api.js';
+import {
+  ago,
+  byPosition,
+  duration,
+  editableHours,
+  engineName,
+  meterDigits,
+  parseHours,
+} from './format.js';
 
-function clearErrors() {
-  const errorContainer = document.getElementById('error-container');
-  if (errorContainer) errorContainer.innerHTML = '';
-}
+const REFRESH_MS = 5000;
+const UNDO_MS = 10000;
+const MESSAGE_MS = 5000;
+const PLUGIN_SETTINGS =
+  '/admin/#/serverConfiguration/plugins/signalk-engine-hours';
 
-function escapeAttr(str) {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
+const $ = (id) => document.getElementById(id);
+const cards = new Map(); // engine path -> { root, parts, engine }
+let access = { signedIn: true, trip: true, admin: true };
+let accessIsStale = true; // look it up again on the next successful load
+let boatMode = null;
+let refreshTimer = null;
+let latestRequest = 0;
 
-function setButtonsEnabled(enabled) {
-  document.getElementById('reload-button').disabled = !enabled;
-  if (!enabled) {
-    document.getElementById('save-button').style.display = 'none';
-  } else {
-    checkChanges();
+/* ---------- Display (light, dark, red) ---------- */
+
+const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+
+function applyDisplay() {
+  let display = $('display').value;
+  if (display === 'auto') {
+    // Follow the boat's own night mode when it has one, else this device.
+    if (boatMode === 'night') display = 'red';
+    else if (boatMode === 'day') display = 'light';
+    else display = systemDark.matches ? 'dark' : 'light';
   }
+  document.documentElement.dataset.display = display;
 }
 
-async function fetchData() {
-  if (isFetching) return;
-  isFetching = true;
-  clearErrors();
-  setButtonsEnabled(false);
+function setUpDisplay() {
   try {
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`HTTP error! Status: ${response.status}`);
-    }
-    jsonData = await response.json();
-    if (!jsonData || !Array.isArray(jsonData.paths)) {
-      jsonData = { paths: [] };
-      displayErrorMessage('Invalid data received from server');
-    }
-    displayJsonData();
-  } catch (error) {
-    displayErrorMessage(error.message);
-  } finally {
-    isFetching = false;
-    setButtonsEnabled(true);
+    const saved = localStorage.getItem('engine-hours-display');
+    if (saved) $('display').value = saved;
+  } catch {
+    // Storage can be blocked; the choice then lasts until the page closes.
   }
-}
-
-function displayJsonData() {
-  const jsonContainer = document.getElementById('json-container');
-  jsonContainer.innerHTML = '';
-
-  jsonData.paths.forEach((pathData, index) => {
-    const rawPath =
-      pathData && typeof pathData.path === 'string' ? pathData.path : '';
-    const matches = rawPath.match(/[^.]+\.(.+)\.[^.]+/);
-    const rawName = matches ? matches[1] : 'unknown';
-    const safeAttrName = escapeAttr(rawName);
-    const runTimeSec = Number(pathData && pathData.runTime) || 0;
-    const runTimeTripSec = Number(pathData && pathData.runTimeTrip) || 0;
-    const runTimeHours = (runTimeSec / SECONDS_PER_HOUR).toFixed(2);
-    const runTimeTripHours = (runTimeTripSec / SECONDS_PER_HOUR).toFixed(2);
-
-    const card = document.createElement('div');
-    card.className = 'engine-card';
-
-    const headerEl = document.createElement('div');
-    headerEl.className = 'engine-header';
-
-    const nameEl = document.createElement('div');
-    nameEl.className = 'engine-name';
-    const icon = document.createElement('i');
-    icon.className = 'fas fa-cog';
-    nameEl.appendChild(icon);
-    nameEl.appendChild(document.createTextNode(' propulsion.' + rawName));
-
-    const deleteBtn = document.createElement('button');
-    deleteBtn.className = 'delete-btn';
-    deleteBtn.innerHTML = '<i class="fas fa-trash"></i> Delete';
-    deleteBtn.addEventListener('click', () => deleteSection(index));
-
-    headerEl.appendChild(nameEl);
-    headerEl.appendChild(deleteBtn);
-    card.appendChild(headerEl);
-
-    const bodyEl = document.createElement('div');
-    bodyEl.className = 'engine-body';
-    bodyEl.innerHTML = `
-      <div class="metric-row">
-        <div class="metric-group">
-          <label class="metric-label" for="runTime${index}">Total Runtime</label>
-          <div class="metric-wrapper">
-            <input class="metric-input" type="number" step="1.0" min="0"
-                   id="runTime${index}"
-                   data-path-index="${index}" data-field="runTime"
-                   value="${runTimeHours}"
-                   aria-label="Total Runtime for ${safeAttrName}">
-            <span class="metric-unit">hours</span>
-          </div>
-        </div>
-        <div class="metric-group">
-          <label class="metric-label" for="runTimeTrip${index}">Trip Runtime</label>
-          <div class="metric-wrapper">
-            <input class="metric-input" type="number" step="1.0" min="0"
-                   id="runTimeTrip${index}"
-                   data-path-index="${index}" data-field="runTimeTrip"
-                   value="${runTimeTripHours}"
-                   aria-label="Trip Runtime for ${safeAttrName}">
-            <span class="metric-unit">hours</span>
-          </div>
-        </div>
-      </div>
-    `;
-    card.appendChild(bodyEl);
-    jsonContainer.appendChild(card);
+  if (!$('display').value) $('display').value = 'auto';
+  $('display').addEventListener('change', () => {
+    try {
+      localStorage.setItem('engine-hours-display', $('display').value);
+    } catch {
+      // As above.
+    }
+    applyDisplay();
   });
-
-  checkChanges();
+  systemDark.addEventListener('change', applyDisplay);
+  applyDisplay();
 }
 
-function deleteSection(index) {
-  if (
-    !jsonData ||
-    !Array.isArray(jsonData.paths) ||
-    jsonData.paths.length <= index
-  ) {
-    return;
-  }
-  const entry = jsonData.paths[index];
-  const entryPath = entry && typeof entry.path === 'string' ? entry.path : '';
-  const matches = entryPath.match(/[^.]+\.(.+)\.[^.]+/);
-  const name = matches ? matches[1] : 'this engine';
-  if (!confirm(`Delete ${name}? This cannot be undone after saving.`)) return;
-  jsonData.paths.splice(index, 1);
-  displayJsonData();
-  document.getElementById('save-button').style.display = '';
+/* ---------- Messages ---------- */
+
+// Shows a full-width notice: a title, an explanation and optional links.
+function showNotice(title, text, links = []) {
+  const heading = document.createElement('h2');
+  heading.textContent = title;
+  const paragraph = document.createElement('p');
+  paragraph.textContent = text;
+  const actions = links.map(([label, href]) => {
+    const link = document.createElement('a');
+    link.className = 'button';
+    link.href = href;
+    link.textContent = label;
+    return link;
+  });
+  $('notice').replaceChildren(heading, paragraph, ...actions);
+  $('notice').hidden = false;
 }
 
-async function saveChanges() {
-  if (isSaving) return;
-  if (!jsonData || !Array.isArray(jsonData.paths)) return;
+let toastTimer = null;
+let undoAction = null;
 
-  clearErrors();
+function hideToast() {
+  clearTimeout(toastTimer);
+  $('toast').hidden = true;
+  undoAction = null;
+}
 
-  // Validate all inputs before locking the UI — collect all errors at once
-  const inputs = document.querySelectorAll(
-    'input[data-path-index][data-field]',
-  );
-  const errors = [];
-  const updates = [];
-  for (let i = 0; i < inputs.length; i++) {
-    const pathIndex = parseInt(inputs[i].dataset.pathIndex, 10);
-    const field = inputs[i].dataset.field;
-    const inputValue = parseFloat(inputs[i].value);
-    if (isNaN(inputValue) || inputValue < 0) {
-      errors.push(
-        `Invalid value for ${field} at engine ${pathIndex + 1}. Must be a non-negative number.`,
-      );
-    } else if (EDITABLE_FIELDS.includes(field)) {
-      updates.push({
-        pathIndex,
-        field,
-        value: Math.round(inputValue * SECONDS_PER_HOUR),
-      });
-    }
-  }
-  if (errors.length > 0) {
-    errors.forEach((msg) => displayErrorMessage(msg));
-    return;
-  }
+function showToast(text, undo = null) {
+  clearTimeout(toastTimer);
+  undoAction = undo;
+  $('toast-text').textContent = text;
+  $('toast-undo').hidden = !undo;
+  $('toast').hidden = false;
+  toastTimer = setTimeout(hideToast, undo ? UNDO_MS : MESSAGE_MS);
+}
 
-  // Build the payload without mutating jsonData — on a failed save the
-  // in-memory state must stay in sync with what the server actually has.
-  const payload = {
-    ...jsonData,
-    paths: jsonData.paths.map((p) => ({ ...p })),
+/* ---------- Engine cards ---------- */
+
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function createCard(path) {
+  const root = $('engine-template').content.firstElementChild.cloneNode(true);
+  const part = (name) => root.querySelector(`[data-${name}]`);
+  const card = {
+    root,
+    engine: null,
+    parts: Object.fromEntries(
+      [
+        'name',
+        'state',
+        'meter',
+        'padding',
+        'whole',
+        'tenth',
+        'exact',
+        'trip',
+        'reset',
+        'last',
+        'edit',
+      ].map((name) => [name, part(name)]),
+    ),
   };
-  updates.forEach(({ pathIndex, field, value }) => {
-    if (payload.paths[pathIndex]) payload.paths[pathIndex][field] = value;
+  card.parts.reset.addEventListener('click', () => resetTrip(card.engine));
+  card.parts.edit.addEventListener('click', () => openEditor(card.engine));
+  cards.set(path, card);
+  return card;
+}
+
+function renderCard(engine, label) {
+  const card = cards.get(engine.path) || createCard(engine.path);
+  const { parts } = card;
+  card.engine = engine;
+
+  setText(parts.name, label);
+  setText(parts.state, engine.running ? 'Running' : 'Stopped');
+  card.root.classList.toggle('running', engine.running);
+
+  const digits = meterDigits(engine.runTime);
+  setText(parts.padding, digits.padding);
+  setText(parts.whole, digits.whole);
+  setText(parts.tenth, digits.tenth);
+  parts.meter.setAttribute(
+    'aria-label',
+    `Hour meter: ${digits.whole}.${digits.tenth} hours`,
+  );
+  setText(parts.exact, duration(engine.runTime));
+  setText(parts.trip, duration(engine.runTimeTrip));
+
+  let last = 'Hasn’t run since logging began';
+  if (engine.running) last = 'Counting now';
+  else if (engine.lastRun) last = `Last ran ${ago(engine.lastRun)}`;
+  setText(parts.last, last);
+
+  parts.reset.hidden = !access.trip;
+  parts.reset.disabled = engine.runTimeTrip === 0;
+  parts.reset.setAttribute('aria-label', `Reset trip hours for ${label}`);
+  parts.edit.hidden = !access.admin;
+  parts.edit.setAttribute('aria-label', `Edit ${label}`);
+  return card.root;
+}
+
+function render(engines) {
+  const sorted = [...engines].sort(byPosition);
+  const names = sorted.map(engineName);
+  const container = $('engines');
+  cards.forEach((card, path) => {
+    if (engines.some((engine) => engine.path === path)) return;
+    card.root.remove();
+    cards.delete(path);
   });
-
-  isSaving = true;
-  setButtonsEnabled(false);
-  try {
-    const response = await fetch(url, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) {
-      throw new Error(`HTTP error! Status: ${response.status}`);
+  sorted.forEach((engine, index) => {
+    // Two engines with one name: add the data source so they can be told apart.
+    const twin = names.filter((name) => name === names[index]).length > 1;
+    const source = engine.path.split('.').slice(1).join('.');
+    const label = twin ? `${names[index]} (${source})` : names[index];
+    const root = renderCard(engine, label);
+    if (container.children[index] !== root) {
+      container.insertBefore(root, container.children[index] || null);
     }
-    // Reload from the server (source of truth) and let it own button state.
-    await fetchData();
-  } catch (error) {
-    displayErrorMessage(error.message);
-  } finally {
-    isSaving = false;
-    setButtonsEnabled(true);
-  }
+  });
 }
 
-function displayErrorMessage(message) {
-  const errorContainer = document.getElementById('error-container');
-  const errorDiv = document.createElement('div');
-  errorDiv.className = 'alert-modern alert-danger-modern';
-  errorDiv.setAttribute('role', 'alert');
+/* ---------- Loading ---------- */
 
-  const textSpan = document.createElement('span');
-  textSpan.textContent = message;
-  errorDiv.appendChild(textSpan);
-
-  const dismissBtn = document.createElement('button');
-  dismissBtn.className = 'alert-dismiss';
-  dismissBtn.innerHTML = '&times;';
-  dismissBtn.setAttribute('aria-label', 'Dismiss error');
-  dismissBtn.addEventListener('click', () => errorDiv.remove());
-  errorDiv.appendChild(dismissBtn);
-
-  errorContainer.appendChild(errorDiv);
-  setTimeout(() => {
-    if (errorDiv.parentNode) errorDiv.remove();
-  }, ERROR_TIMEOUT_MS);
+function setLink(state, text) {
+  $('link').dataset.state = state;
+  setText($('link'), text);
 }
 
-function checkChanges() {
-  const saveButton = document.getElementById('save-button');
-  if (!jsonData || !Array.isArray(jsonData.paths)) {
-    saveButton.style.display = 'none';
+async function explain(error) {
+  accessIsStale = true;
+  if (error.kind === 'offline' || error.kind === 'server') {
+    setLink('lost', 'No connection');
+    showNotice(
+      error.message,
+      cards.size
+        ? 'These are the last known hours. Trying again every few seconds.'
+        : 'Trying again every few seconds. Check that this device is on the boat’s network.',
+    );
     return;
   }
-  const inputs = document.querySelectorAll(
-    'input[data-path-index][data-field]',
-  );
-  let dataChanged = false;
-
-  for (let i = 0; i < inputs.length; i++) {
-    const pathIndex = parseInt(inputs[i].dataset.pathIndex, 10);
-    const field = inputs[i].dataset.field;
-    const entry = jsonData.paths[pathIndex];
-    if (!entry) continue;
-    const inputValue = parseFloat(inputs[i].value);
-    if (isNaN(inputValue)) {
-      dataChanged = true;
-      break;
+  setLink('lost', 'Not available');
+  $('engines').replaceChildren();
+  cards.clear();
+  if (error.kind === 'denied') {
+    access = await getAccess();
+    if (access.signedIn) {
+      showNotice(
+        'This account can’t see engine hours',
+        'Ask whoever manages the boat’s Signal K server to give your account access, or to update the server.',
+      );
+    } else {
+      showNotice(
+        'Sign in to see engine hours',
+        'Use your account on the boat’s Signal K server, then come back to this page.',
+        [['Sign in', '/admin/#/login']],
+      );
     }
-    const originalDisplayed = parseFloat(
-      ((Number(entry[field]) || 0) / SECONDS_PER_HOUR).toFixed(2),
-    );
-    if (inputValue !== originalDisplayed) {
-      dataChanged = true;
-      break;
-    }
+    return;
   }
-
-  saveButton.style.display = dataChanged ? '' : 'none';
+  showNotice(
+    'Engine hours logging is off',
+    'Turn on the SignalK Engine Hours plugin and hours will appear here.',
+    [['Open plugin settings', PLUGIN_SETTINGS]],
+  );
 }
 
-document.getElementById('reload-button').addEventListener('click', fetchData);
-document.getElementById('save-button').addEventListener('click', saveChanges);
-document.addEventListener('input', (event) => {
-  const input = event.target;
-  if (input.tagName === 'INPUT' && input.type === 'number') {
-    checkChanges();
+async function refresh() {
+  clearTimeout(refreshTimer);
+  latestRequest += 1;
+  const request = latestRequest;
+  try {
+    const data = await getEngines();
+    if (accessIsStale) {
+      access = await getAccess();
+      accessIsStale = false;
+      $('sign-in').hidden = access.signedIn;
+    }
+    // A newer request, or a change made meanwhile, makes this answer outdated.
+    if (request !== latestRequest) return;
+    boatMode = data.mode;
+    applyDisplay();
+    render(data.engines);
+    setLink('live', 'Live');
+    if (data.engines.length) {
+      $('notice').hidden = true;
+    } else {
+      showNotice(
+        'Start an engine to begin',
+        `Each engine appears here by itself the first time it reports ${data.monitorPath}. If nothing shows up with the engine running, check that the data reaches the server.`,
+        [
+          ['See incoming data', '/admin/#/databrowser'],
+          ['Open plugin settings', PLUGIN_SETTINGS],
+        ],
+      );
+    }
+  } catch (error) {
+    if (request !== latestRequest) return;
+    await explain(error);
+  }
+  if (request === latestRequest && !document.hidden) {
+    refreshTimer = setTimeout(refresh, REFRESH_MS);
+  }
+}
+
+/* ---------- Actions ---------- */
+
+const labelOf = (engine) => cards.get(engine.path)?.parts.name.textContent;
+
+async function resetTrip(engine) {
+  const label = labelOf(engine);
+  try {
+    const { previous } = await setTrip(engine.path, 0);
+    showToast(`${label} trip reset`, async () => {
+      // Add back what was cleared on top of anything counted since.
+      const { engines } = await getEngines();
+      const now = engines.find((item) => item.path === engine.path);
+      if (now) await setTrip(engine.path, now.runTimeTrip + previous);
+    });
+  } catch (error) {
+    showToast(`Trip not reset. ${error.message}.`);
+  }
+  refresh();
+}
+
+$('toast-undo').addEventListener('click', async () => {
+  const undo = undoAction;
+  hideToast();
+  if (!undo) return;
+  try {
+    await undo();
+    showToast('Trip hours restored');
+  } catch (error) {
+    showToast(`Couldn’t undo. ${error.message}.`);
+  }
+  refresh();
+});
+
+/* ---------- Edit dialog ---------- */
+
+let editing = null; // { engine, label, initial }
+
+const HOUR_FIELDS = [
+  ['total', 'runTime'],
+  ['trip', 'runTimeTrip'],
+];
+
+function showHint(field) {
+  const input = $(`edit-${field}`);
+  const seconds = parseHours(input.value);
+  input.setAttribute('aria-invalid', String(seconds === null));
+  $(`hint-${field}`).textContent =
+    seconds === null
+      ? 'Type hours, like 1250.5 or 1250:30'
+      : `= ${duration(seconds)}`;
+}
+
+function openEditor(engine) {
+  const label = labelOf(engine);
+  const initial = {
+    name: engine.name || '',
+    total: editableHours(engine.runTime),
+    trip: editableHours(engine.runTimeTrip),
+  };
+  editing = { engine, label, initial };
+  $('editor-title').textContent = `Edit ${label}`;
+  $('edit-name').placeholder = engineName({ id: engine.id });
+  Object.entries(initial).forEach(([field, value]) => {
+    $(`edit-${field}`).value = value;
+  });
+  HOUR_FIELDS.forEach(([field]) => showHint(field));
+  $('editor-error').textContent = '';
+  $('editor').showModal();
+}
+
+HOUR_FIELDS.forEach(([field]) => {
+  $(`edit-${field}`).addEventListener('input', () => showHint(field));
+});
+$('editor-cancel').addEventListener('click', () => $('editor').close());
+
+$('editor').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const { engine, label, initial } = editing;
+  const changes = {};
+  const name = $('edit-name').value.trim();
+  if (name !== initial.name) changes.name = name || null;
+
+  for (const [field, key] of HOUR_FIELDS) {
+    const input = $(`edit-${field}`);
+    // Only send what was changed: a running engine keeps counting meanwhile.
+    if (input.value.trim() !== initial[field]) {
+      const seconds = parseHours(input.value);
+      if (seconds === null) {
+        input.focus();
+        return;
+      }
+      changes[key] = seconds;
+    }
+  }
+  if (!Object.keys(changes).length) {
+    $('editor').close();
+    return;
+  }
+
+  $('editor-save').disabled = true;
+  try {
+    await updateEngine(engine.path, changes);
+    $('editor').close();
+    showToast(`${name || label} saved`);
+    refresh();
+  } catch (error) {
+    $('editor-error').textContent = `Not saved. ${error.message}.`;
+  } finally {
+    $('editor-save').disabled = false;
   }
 });
 
-fetchData();
+$('editor-remove').addEventListener('click', () => {
+  const { engine, label } = editing;
+  $('editor').close();
+  $('remover-title').textContent = `Remove ${label}?`;
+  $('remover-text').textContent =
+    `This erases its ${duration(engine.runTime)} for good. If the engine reports again, it comes back starting from zero.`;
+  $('remover-error').textContent = '';
+  $('remover').showModal();
+});
+$('remover-cancel').addEventListener('click', () => $('remover').close());
+
+$('remover').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const { engine, label } = editing;
+  $('remover-confirm').disabled = true;
+  try {
+    await removeEngine(engine.path);
+    $('remover').close();
+    showToast(`${label} removed`);
+    refresh();
+  } catch (error) {
+    $('remover-error').textContent = `Not removed. ${error.message}.`;
+  } finally {
+    $('remover-confirm').disabled = false;
+  }
+});
+
+/* ---------- Start ---------- */
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(refreshTimer);
+  else refresh();
+});
+
+setUpDisplay();
+setLink('wait', 'Connecting');
+refresh();

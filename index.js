@@ -1,5 +1,6 @@
-const { readFile, writeFile, rename } = require('fs/promises');
+const { copyFile, readFile, writeFile, rename } = require('fs/promises');
 const { join } = require('path');
+const { version } = require('./package.json');
 
 module.exports = function createPlugin(app) {
   const plugin = {};
@@ -14,6 +15,10 @@ module.exports = function createPlugin(app) {
   // Upper bound on engines accepted in a single PUT — guards against unbounded
   // payloads exhausting memory / disk.
   const MAX_ENGINES = 64;
+  // The two leaf paths the plugin can monitor. An engine keeps its hours when the
+  // user switches between them (see findEngine).
+  const MONITORED_PATH = /^propulsion\.([^.]+)\.(?:revolutions|state)$/;
+  const MAX_NAME_LENGTH = 40;
   // Accrual is capped at this many sampling periods to absorb a couple of
   // missed updates without counting a long data gap / forward clock jump as
   // continuous runtime.
@@ -32,6 +37,10 @@ module.exports = function createPlugin(app) {
   let writeDirty = false;
   let writeTimer = null;
   const metaPublished = new Set();
+  // path -> arrival time (ms) of its latest delta in this session.
+  const lastSeen = new Map();
+  let staleAfterMs = 0;
+  let monitorPath = '';
   // path -> timer re-publishing that engine's values if nothing else has
   // within the minimum report interval.
   const reportTimers = new Map();
@@ -99,6 +108,63 @@ module.exports = function createPlugin(app) {
     return Number.isFinite(val) && val >= 0 ? val : fallback;
   }
 
+  // Returns a trimmed display name, or undefined for "no custom name".
+  function sanitizeName(val) {
+    if (typeof val !== 'string') return undefined;
+    // eslint-disable-next-line no-control-regex
+    const name = val.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    return name ? name.slice(0, MAX_NAME_LENGTH) : undefined;
+  }
+
+  function findEngine(path) {
+    const exact = engines.paths.find((item) => item.path === path);
+    if (exact) return exact;
+    // The user switched between revolutions and state: carry the stored engine
+    // over instead of starting a second one from zero. Only an engine that has
+    // not reported under its old path in this session can be carried over.
+    const match = path.match(MONITORED_PATH);
+    if (!match) return undefined;
+    return engines.paths.find((item) => {
+      const other = item.path.match(MONITORED_PATH);
+      return other && other[1] === match[1] && !lastSeen.has(item.path);
+    });
+  }
+
+  // `running` alone goes stale when the ignition also powers the sensor: the
+  // data just stops. Treat a silent engine as stopped.
+  function isRunning(engine) {
+    return (
+      !!engine.running &&
+      lastSeen.has(engine.path) &&
+      Date.now() - lastSeen.get(engine.path) <= staleAfterMs
+    );
+  }
+
+  function describeEngine(engine) {
+    return {
+      path: engine.path,
+      id: engine.path.split('.')[1],
+      name: engine.name || null,
+      runTime: engine.runTime,
+      runTimeTrip: engine.runTimeTrip,
+      running: isRunning(engine),
+      lastRun: engine.runTime > 0 ? engine.time : null,
+    };
+  }
+
+  // Shown next to the plugin in the server's admin UI.
+  function updateStatus() {
+    if (typeof app.setPluginStatus !== 'function') return;
+    const names = engines.paths.map(
+      (engine) => engine.name || engine.path.split('.')[1],
+    );
+    app.setPluginStatus(
+      names.length
+        ? `Logging hours for ${names.join(', ')}`
+        : `Waiting for engine data on ${monitorPath}`,
+    );
+  }
+
   // Resolves the minimum report interval option (hours) to milliseconds.
   // 0 disables periodic reporting; invalid values fall back to the default.
   function resolveMinReportIntervalMs(value) {
@@ -133,6 +199,8 @@ module.exports = function createPlugin(app) {
     const updateRate = Math.max(1, options.updateRate || 60);
     minReportIntervalMs = resolveMinReportIntervalMs(options.minReportInterval);
     enginesFile = join(app.getDataDirPath(), 'engines.json');
+    staleAfterMs = updateRate * MAX_STEP_PERIODS * 1000;
+    monitorPath = options.monitorPath || 'propulsion.*.revolutions';
 
     // stampNow: publish with the current time instead of engine.time (the
     // last-running time), for re-sends and edits that are not new measurements.
@@ -217,6 +285,7 @@ module.exports = function createPlugin(app) {
                 })
                 .map((p) => ({
                   path: p.path,
+                  name: sanitizeName(p.name),
                   runTime: sanitizeNumber(p.runTime, 0),
                   runTimeTrip: sanitizeNumber(p.runTimeTrip, 0),
                   running: false, // intentionally non-durable: prevents phantom time accrual across restarts
@@ -228,6 +297,11 @@ module.exports = function createPlugin(app) {
           }
         } catch (parseError) {
           app.debug(`Error parsing engines.json: ${parseError.message}`);
+          // The next save would overwrite the file. Keep the unreadable copy so
+          // the hours in it can still be recovered by hand.
+          copyFile(enginesFile, `${enginesFile}.corrupt`).catch((err) =>
+            app.debug(`Could not keep corrupt file: ${err.message}`),
+          );
           return;
         }
         const numberEngines = engines.paths.length;
@@ -236,6 +310,7 @@ module.exports = function createPlugin(app) {
         engines.paths.forEach((engine) => {
           reportData(engine);
         });
+        updateStatus();
       })
       .catch((error) => {
         if (error.code === 'ENOENT') {
@@ -249,13 +324,13 @@ module.exports = function createPlugin(app) {
       context: 'vessels.self',
       subscribe: [
         {
-          path: options.monitorPath
-            ? options.monitorPath
-            : 'propulsion.*.revolutions',
+          path: monitorPath,
           period: updateRate * 1000,
         },
       ],
     };
+
+    updateStatus();
 
     app.subscriptionmanager.subscribe(
       subscription,
@@ -276,8 +351,15 @@ module.exports = function createPlugin(app) {
               );
               return;
             }
-            let engine = engines.paths.find((item) => item.path === v.path);
+            let engine = findEngine(v.path);
             let isNew = false;
+            if (engine && engine.path !== v.path) {
+              app.debug(`${engine.path} is now monitored as ${v.path}`);
+              clearReportTimer(engine.path);
+              engine.path = v.path;
+              isNew = true; // persist and publish under the new path
+            }
+            lastSeen.set(v.path, Date.now());
 
             if (!engine) {
               app.debug('new engine');
@@ -337,6 +419,7 @@ module.exports = function createPlugin(app) {
               scheduleDebouncedWrite();
               reportData(engine);
             }
+            if (isNew) updateStatus();
           });
         });
       },
@@ -344,6 +427,106 @@ module.exports = function createPlugin(app) {
   };
 
   plugin.registerWithRouter = (router) => {
+    // Servers with per-route access levels let crew accounts view the hours and
+    // reset the trip counter. Older servers keep every plugin route admin-only.
+    const access = (level) =>
+      typeof router.access === 'function' ? router.access(level) : router;
+
+    function withEngine(handler) {
+      return (req, res) => {
+        const engine = engines.paths.find(
+          (item) => item.path === req.params.path,
+        );
+        if (!engine) {
+          res.status(404).json({ message: 'Engine not found' });
+          return;
+        }
+        handler(engine, req, res);
+      };
+    }
+
+    // Persists a change to one engine, then answers with `body`.
+    function saveAndSend(res, body) {
+      updateStatus();
+      writeToPersistentStore(engines)
+        .then(() => res.json(body()))
+        .catch((err) => {
+          app.debug(`Write error: ${err.message}`);
+          res.status(500).json({ message: 'Failed to save data' });
+        });
+    }
+
+    const isDuration = (val) => Number.isFinite(val) && val >= 0;
+
+    access('readonly').get('/engines', (req, res) => {
+      const mode =
+        typeof app.getSelfPath === 'function'
+          ? app.getSelfPath('environment.mode.value')
+          : null;
+      res.json({
+        version,
+        monitorPath,
+        updateRate: staleAfterMs / MAX_STEP_PERIODS / 1000,
+        mode: mode === 'day' || mode === 'night' ? mode : null,
+        engines: engines.paths.map(describeEngine),
+      });
+    });
+
+    // Sets the trip counter. Everyday action, so it only needs write access.
+    access('readwrite').put(
+      '/engines/:path/trip',
+      withEngine((engine, req, res) => {
+        const runTime = req.body && req.body.runTime;
+        if (!isDuration(runTime)) {
+          res.status(400).json({ message: 'runTime must be seconds >= 0' });
+          return;
+        }
+        const previous = engine.runTimeTrip;
+        Object.assign(engine, { runTimeTrip: runTime });
+        reportData(engine, { stampNow: true });
+        saveAndSend(res, () => ({ previous, engine: describeEngine(engine) }));
+      }),
+    );
+
+    // Changes only the fields that are sent, so an edit never rolls back hours
+    // that accrued on other counters or engines in the meantime.
+    router.patch(
+      '/engines/:path',
+      withEngine((engine, req, res) => {
+        const body = req.body || {};
+        const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
+        const counters = ['runTime', 'runTimeTrip'].filter(has);
+        const validName =
+          !has('name') || body.name === null || typeof body.name === 'string';
+        if (
+          (!counters.length && !has('name')) ||
+          !validName ||
+          !counters.every((key) => isDuration(body[key]))
+        ) {
+          res.status(400).json({ message: 'Invalid engine data' });
+          return;
+        }
+        if (has('name')) {
+          Object.assign(engine, { name: sanitizeName(body.name) });
+        }
+        counters.forEach((key) => {
+          Object.assign(engine, { [key]: body[key] });
+        });
+        if (counters.length) reportData(engine, { stampNow: true });
+        saveAndSend(res, () => ({ engine: describeEngine(engine) }));
+      }),
+    );
+
+    router.delete(
+      '/engines/:path',
+      withEngine((engine, req, res) => {
+        engines.paths = engines.paths.filter((item) => item !== engine);
+        clearReportTimer(engine.path);
+        saveAndSend(res, () => ({ removed: engine.path }));
+      }),
+    );
+
+    // Original whole-list API, kept for existing integrations.
     router.get('/hours', (req, res) => {
       res.json(engines);
     });
@@ -381,9 +564,12 @@ module.exports = function createPlugin(app) {
         ) &&
         new Set(paths.map((p) => p.path)).size === paths.length
       ) {
+        const names = new Map(engines.paths.map((p) => [p.path, p.name]));
         engines = {
           paths: newEngines.paths.map((p) => ({
             path: p.path,
+            // Clients that predate names don't send one: keep what is stored.
+            name: 'name' in p ? sanitizeName(p.name) : names.get(p.path),
             runTime: p.runTime,
             runTimeTrip: p.runTimeTrip,
             running: !!p.running,
@@ -424,6 +610,7 @@ module.exports = function createPlugin(app) {
     reportData = () => {};
     const flushed = flushWrite();
     engines = { paths: [] };
+    lastSeen.clear();
     metaPublished.clear();
     writePromise = flushed.catch(() => {});
     return flushed;
@@ -435,23 +622,30 @@ module.exports = function createPlugin(app) {
       monitorPath: {
         type: 'string',
         default: 'propulsion.*.revolutions',
-        title: 'Detect engine running by monitoring:',
+        title: 'How to detect a running engine',
+        description:
+          'Revolutions suits most boats. Choose state if your engine only reports started/stopped. Switching keeps the logged hours.',
         enum: ['propulsion.*.revolutions', 'propulsion.*.state'],
+        enumNames: [
+          'Engine speed (propulsion.*.revolutions)',
+          'Engine state (propulsion.*.state)',
+        ],
       },
       updateRate: {
         type: 'integer',
         default: 60,
         minimum: 1,
-        title:
-          'How often engine revolutions/state is monitored. Default value is 60s',
+        title: 'Check engines every (seconds)',
+        description: 'The default of 60 is fine for most boats.',
       },
       minReportInterval: {
         type: 'number',
         default: DEFAULT_MIN_REPORT_HOURS,
         minimum: 0,
         maximum: MAX_MIN_REPORT_HOURS,
-        title:
-          'Minimum report interval (hours): runtime values are re-sent to SignalK at least this often, even when unchanged. 0 disables. Default value is 12h',
+        title: 'Re-send unchanged hours every (hours)',
+        description:
+          'Keeps loggers and dashboards supplied while the engine is off. Default 12, 0 turns it off.',
       },
     },
   };
