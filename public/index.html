@@ -60,12 +60,116 @@
           <button type="button" class="button" data-reset>Reset trip</button>
           <button type="button" class="undo" data-undo></button>
         </div>
+        <section class="services">
+          <header>
+            <h3>Service</h3>
+            <button type="button" class="button quiet" data-add>
+              Add reminder
+            </button>
+          </header>
+          <p class="none" data-none>No reminders yet.</p>
+          <ul data-services></ul>
+        </section>
         <footer>
           <p data-last></p>
-          <button type="button" class="button quiet" data-edit>Edit</button>
+          <button type="button" class="button quiet" data-edit>
+            Edit engine
+          </button>
         </footer>
       </article>
     </template>
+
+    <template id="service-template">
+      <li class="service">
+        <div>
+          <strong data-service-name></strong>
+          <span data-service-when></span>
+          <progress max="1" data-service-progress></progress>
+        </div>
+        <button type="button" class="button quiet" data-service-edit>
+          Edit
+        </button>
+        <button type="button" class="button" data-service-done>Done</button>
+        <button type="button" class="undo" data-service-undo>Undo done</button>
+      </li>
+    </template>
+
+    <dialog id="service-editor" aria-labelledby="service-editor-title">
+      <form method="dialog" novalidate>
+        <h2 id="service-editor-title"></h2>
+        <div
+          id="service-editor-ideas"
+          class="ideas"
+          role="group"
+          aria-label="Ideas"
+        ></div>
+        <label>
+          What needs doing
+          <input
+            id="service-name"
+            type="text"
+            maxlength="40"
+            autocomplete="off"
+            placeholder="Oil and filter"
+          />
+        </label>
+        <div class="pair">
+          <label>
+            Every (hours)
+            <input
+              id="service-hours"
+              type="text"
+              inputmode="numeric"
+              autocomplete="off"
+            />
+          </label>
+          <label>
+            Or every (months)
+            <input
+              id="service-months"
+              type="text"
+              inputmode="numeric"
+              autocomplete="off"
+            />
+          </label>
+        </div>
+        <p class="help">
+          Whichever comes first. Leave one empty to use only the other. Your
+          engine’s manual has the right intervals.
+        </p>
+        <div class="pair">
+          <label>
+            Last done at (hours)
+            <input
+              id="service-done-hours"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+            />
+          </label>
+          <label>
+            Last done on
+            <input id="service-done-date" type="date" />
+          </label>
+        </div>
+        <p id="service-editor-error" class="error" role="alert"></p>
+        <div class="actions">
+          <button
+            id="service-editor-remove"
+            type="button"
+            class="button danger"
+          >
+            Remove reminder
+          </button>
+          <button id="service-editor-cancel" type="button" class="button">
+            Cancel
+          </button>
+          <button id="service-editor-save" type="submit" class="button primary">
+            Save
+          </button>
+        </div>
+      </form>
+    </dialog>
 
     <dialog id="editor" aria-labelledby="editor-title">
       <form method="dialog" novalidate>
@@ -120,7 +224,7 @@
           <button id="remover-cancel" type="button" class="button">
             Keep engine
           </button>
-          <button id="remover-confirm" type="submit" class="button danger">
+          <button id="remover-save" type="submit" class="button danger">
             Remove engine
           </button>
         </div>

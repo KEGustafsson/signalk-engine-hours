@@ -80,3 +80,60 @@ export function parseHours(text) {
 export function editableHours(seconds) {
   return String(Math.round(((Number(seconds) || 0) / HOUR) * 100) / 100);
 }
+
+// Rounds to the unit people plan in: "5 days", "3 weeks", "4 months".
+function calendarSpan(ms) {
+  const days = Math.round(ms / 86400000);
+  let [count, unit] = [Math.round(days / 30.44), 'month'];
+  if (days < 14) [count, unit] = [days, 'day'];
+  else if (days < 60) [count, unit] = [Math.round(days / 7), 'week'];
+  return `${count} ${unit}${count === 1 ? '' : 's'}`;
+}
+
+function hourSpan(seconds) {
+  const hours = seconds / HOUR;
+  // Under ten hours the tenths matter, like on the meter.
+  const shown = hours < 10 ? Math.floor(hours * 10) / 10 : Math.floor(hours);
+  return `${new Intl.NumberFormat().format(shown)} h`;
+}
+
+// "In 40 h or 3 months", "Due now", "12 h overdue"
+export function serviceWhen(service, now = Date.now()) {
+  const left = service.remaining;
+  const timeLeft = service.dueAt ? Date.parse(service.dueAt) - now : null;
+  if (service.state === 'due') {
+    const over = [];
+    if (left !== null && left <= -HOUR / 10) over.push(hourSpan(-left));
+    if (timeLeft !== null && timeLeft <= -86400000) {
+      over.push(calendarSpan(-timeLeft));
+    }
+    return over.length ? `Overdue by ${over.join(' and ')}` : 'Due now';
+  }
+  const spans = [];
+  if (left !== null) spans.push(hourSpan(left));
+  if (timeLeft !== null) spans.push(calendarSpan(timeLeft));
+  return `In ${spans.join(' or ')}`;
+}
+
+// Most urgent first.
+export function byUrgency(a, b) {
+  const rank = { due: 0, soon: 1, ok: 2 };
+  return rank[a.state] - rank[b.state] || b.progress - a.progress;
+}
+
+// Reads an optional whole or decimal interval. '' -> null, nonsense -> NaN.
+export function parseInterval(text) {
+  const value = String(text).trim().replace(',', '.');
+  if (!value) return null;
+  return /^\d+(\.\d+)?$/.test(value) && Number(value) > 0 ? Number(value) : NaN;
+}
+
+// Today as the date fields use it, in this device's time zone.
+export function localDate(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return [
+    date.getFullYear(),
+    pad(date.getMonth() + 1),
+    pad(date.getDate()),
+  ].join('-');
+}

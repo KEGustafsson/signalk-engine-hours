@@ -5,9 +5,11 @@
 - feat: new web app. A live dashboard with an hour meter per engine, one-tap
   trip reset with undo, custom engine names, and light, dark and red
   night-vision displays. Auto follows the boat's `environment.mode`
+- feat: service reminders by running hours, by date or both, shown in the web app
+  and published as Signal K notifications
 - feat: works without an internet connection (no icons or fonts from a CDN)
-- feat: crew accounts can view hours and reset the trip on servers that support
-  per-route access; everything else stays admin-only
+- feat: crew accounts can view hours, reset the trip and mark service as done on
+  servers that support per-route access; everything else stays admin-only
 - feat: `/engines` API that changes one engine or value at a time
 - fix: saving in the web app no longer rolls back hours counted since the page
   was opened

@@ -1,19 +1,28 @@
 import {
+  addService,
   getAccess,
   getEngines,
+  markServiceDone,
   removeEngine,
+  removeService,
   resetTripHours,
+  undoServiceDone,
   undoTripReset,
   updateEngine,
+  updateService,
 } from './api.js';
 import {
   ago,
   byPosition,
+  byUrgency,
   duration,
   editableHours,
   engineName,
+  localDate,
   meterDigits,
   parseHours,
+  parseInterval,
+  serviceWhen,
 } from './format.js';
 
 const REFRESH_MS = 5000;
@@ -27,7 +36,7 @@ const cards = new Map(); // engine path -> { root, parts, engine }
 let access = { signedIn: true, trip: true, admin: true };
 let accessIsStale = true; // look it up again on the next successful load
 let boatMode = null;
-const busy = new Set(); // paths of engines whose trip is being reset or restored
+const busy = new Set(); // reset, done and undo actions under way
 let refreshTimer = null;
 let latestRequest = 0;
 
@@ -114,6 +123,7 @@ function createCard(path) {
   const part = (name) => root.querySelector(`[data-${name}]`);
   const card = {
     root,
+    rows: new Map(), // service id -> row element
     engine: null,
     parts: Object.fromEntries(
       [
@@ -129,6 +139,9 @@ function createCard(path) {
         'reset',
         'last',
         'edit',
+        'add',
+        'none',
+        'services',
       ].map((name) => [name, part(name)]),
     ),
   };
@@ -138,21 +151,89 @@ function createCard(path) {
     runUndo(path, () => undoReset(path, lastTrip.id));
   });
   card.parts.edit.addEventListener('click', () => openEditor(card.engine));
+  card.parts.add.addEventListener('click', () =>
+    openServiceEditor(card.engine),
+  );
   cards.set(path, card);
   return card;
 }
 
-function updateTripButtons({ engine, parts }) {
+function updateButtons({ engine, parts, rows }) {
   parts.reset.disabled = engine.runTimeTrip === 0 || busy.has(engine.path);
   parts.undo.disabled = busy.has(engine.path);
+  rows.forEach((row, id) => {
+    row
+      .querySelectorAll('[data-service-done], [data-service-undo]')
+      .forEach((button) => {
+        button.disabled = busy.has(`${engine.path} ${id}`);
+      });
+  });
 }
 
-// A second tap while the server works on the first must not count.
-function setBusy(path, value) {
-  if (value) busy.add(path);
-  else busy.delete(path);
-  const card = cards.get(path);
-  if (card) updateTripButtons(card);
+// A second tap while the server works on the first must not count. `key` stands
+// for what is changed: an engine's trip or one of its reminders.
+function setBusy(key, value) {
+  if (value) busy.add(key);
+  else busy.delete(key);
+  cards.forEach(updateButtons);
+}
+
+function createServiceRow(card, id) {
+  const row = $('service-template').content.firstElementChild.cloneNode(true);
+  const current = () => card.engine.services.find((item) => item.id === id);
+  row
+    .querySelector('[data-service-done]')
+    .addEventListener('click', () => markDone(card.engine, current()));
+  row.querySelector('[data-service-undo]').addEventListener('click', () => {
+    const service = current();
+    const { path } = card.engine;
+    runUndo(`${path} ${id}`, () =>
+      undoDone(path, service, service.lastDone.id),
+    );
+  });
+  row
+    .querySelector('[data-service-edit]')
+    .addEventListener('click', () => openServiceEditor(card.engine, current()));
+  card.rows.set(id, row);
+  return row;
+}
+
+function renderServices(card, engine, label) {
+  const services = [...engine.services].sort(byUrgency);
+  const list = card.parts.services;
+  card.rows.forEach((row, id) => {
+    if (services.some((service) => service.id === id)) return;
+    row.remove();
+    card.rows.delete(id);
+  });
+  services.forEach((service, index) => {
+    const row = card.rows.get(service.id) || createServiceRow(card, service.id);
+    const part = (name) => row.querySelector(`[data-service-${name}]`);
+    row.dataset.state = service.state;
+    setText(part('name'), service.name);
+    setText(part('when'), serviceWhen(service));
+    part('progress').value = service.progress;
+    part('progress').setAttribute('aria-label', 'Interval used');
+    part('done').hidden = !access.trip;
+    part('done').setAttribute('aria-label', `${service.name} done on ${label}`);
+    part('undo').hidden = !access.trip || !service.lastDone;
+    part('undo').setAttribute(
+      'aria-label',
+      `Undo done: ${service.name} on ${label}`,
+    );
+    part('edit').hidden = !access.admin;
+    part('edit').setAttribute('aria-label', `Edit ${service.name} on ${label}`);
+    if (list.children[index] !== row) {
+      list.insertBefore(row, list.children[index] || null);
+    }
+  });
+  list.hidden = !services.length;
+  card.parts.none.hidden = services.length > 0;
+  card.parts.add.hidden = !access.admin;
+  card.parts.add.setAttribute(
+    'aria-label',
+    `Add service reminder for ${label}`,
+  );
 }
 
 function renderCard(engine, label) {
@@ -186,10 +267,11 @@ function renderCard(engine, label) {
     setText(parts.undo, `Undo reset of ${duration(lastTrip.runTime)}`);
   }
   parts.reset.hidden = !access.trip;
-  updateTripButtons(card);
+  updateButtons(card);
   parts.reset.setAttribute('aria-label', `Reset trip hours for ${label}`);
   parts.edit.hidden = !access.admin;
   parts.edit.setAttribute('aria-label', `Edit ${label}`);
+  renderServices(card, engine, label);
   return card.root;
 }
 
@@ -197,6 +279,10 @@ function render(engines) {
   const sorted = [...engines].sort(byPosition);
   const names = sorted.map(engineName);
   const container = $('engines');
+  const due = engines
+    .flatMap((engine) => engine.services)
+    .filter((service) => service.state === 'due').length;
+  document.title = due ? `(${due}) Engine Hours` : 'Engine Hours';
   cards.forEach((card, path) => {
     if (engines.some((engine) => engine.path === path)) return;
     card.root.remove();
@@ -313,15 +399,20 @@ const undoReset = async (path, tripId) =>
     ? 'Trip hours restored'
     : 'Nothing to undo. The trip was changed since.';
 
-async function runUndo(path, undo) {
-  if (busy.has(path)) return;
-  setBusy(path, true);
+const undoDone = async (path, { id, name }, doneId) =>
+  (await undoServiceDone(path, id, doneId)).undone
+    ? `${name} is back as it was`
+    : `Nothing to undo. ${name} was changed since.`;
+
+async function runUndo(key, undo) {
+  if (busy.has(key)) return;
+  setBusy(key, true);
   try {
     showToast(await undo());
   } catch (error) {
     showToast(`Couldn’t undo. ${error.message}.`);
   }
-  setBusy(path, false);
+  setBusy(key, false);
   refresh();
 }
 
@@ -331,25 +422,45 @@ $('toast-undo').addEventListener('click', () => {
   if (undo) undo();
 });
 
-async function resetTrip({ path, tripId }) {
-  if (busy.has(path)) return;
-  const label = labelOf({ path });
-  setBusy(path, true);
+// Resets a trip or marks a job done, and offers to undo it.
+async function endWithUndo(key, { send, undo, done, check, failed }) {
+  if (busy.has(key)) return;
+  setBusy(key, true);
   try {
-    await resetTripHours(path, tripId);
-    showToast(`${label} trip reset`, () =>
-      runUndo(path, () => undoReset(path, tripId)),
-    );
+    await send();
+    showToast(done, () => runUndo(key, undo));
   } catch (error) {
     showToast(
       error.kind === 'offline'
         ? // It may have worked. If so, the card shows that and offers to undo it.
-          `No answer from the server. Check the ${label} trip once it’s back.`
-        : `Trip not reset. ${error.message}.`,
+          `No answer from the server. Check ${check} once it’s back.`
+        : `${failed}. ${error.message}.`,
     );
   }
-  setBusy(path, false);
+  setBusy(key, false);
   refresh();
+}
+
+function resetTrip({ path, tripId }) {
+  const label = labelOf({ path });
+  return endWithUndo(path, {
+    send: () => resetTripHours(path, tripId),
+    undo: () => undoReset(path, tripId),
+    done: `${label} trip reset`,
+    check: `the ${label} trip`,
+    failed: 'Trip not reset',
+  });
+}
+
+function markDone({ path }, service) {
+  const { id, name, doneId } = service;
+  return endWithUndo(`${path} ${id}`, {
+    send: () => markServiceDone(path, id, doneId),
+    undo: () => undoDone(path, service, doneId),
+    done: `${name} done`,
+    check: name,
+    failed: 'Not saved',
+  });
 }
 
 /* ---------- Edit dialog ---------- */
@@ -359,14 +470,16 @@ async function resetTrip({ path, tripId }) {
 let editing = null; // { engine, label, initial }
 let removing = null; // { engine, label }
 
-// Runs a dialog's request and shows how it went.
+// Runs a dialog's request and shows how it went. The dialog's save button and
+// error line are named after it.
 async function submitDialog({ name, isOpen, send, done, failed }) {
-  const button = $(name === 'editor' ? 'editor-save' : 'remover-confirm');
+  const button = $(`${name}-save`);
   button.disabled = true;
   try {
-    await send();
+    const answer = await send();
     if (isOpen()) $(name).close();
-    showToast(done);
+    if (typeof done === 'function') done(answer);
+    else showToast(done);
     refresh();
   } catch (error) {
     let problem = `${failed}. ${error.message}.`;
@@ -466,14 +579,14 @@ $('editor-remove').addEventListener('click', () => {
   $('editor').close();
   $('remover-title').textContent = `Remove ${label}?`;
   $('remover-text').textContent =
-    `This erases its ${duration(engine.runTime)} for good. If the engine reports again, it comes back starting from zero.`;
+    `This erases its ${duration(engine.runTime)} and service reminders for good. If the engine reports again, it comes back starting from zero.`;
   // The other entry takes over when the way engines are detected is switched.
   if ([...cards.values()].some(isTwinOf(engine))) {
     $('remover-text').textContent +=
       ' Its other entry stays, and its hours are used if you change how the plugin detects engines.';
   }
   $('remover-error').textContent = '';
-  $('remover-confirm').disabled = false;
+  $('remover-save').disabled = false;
   $('remover').showModal();
 });
 $('remover-cancel').addEventListener('click', () => $('remover').close());
@@ -489,6 +602,184 @@ $('remover').addEventListener('submit', async (event) => {
     isOpen: () => removing === session,
     send: () => removeEngine(session.engine),
     done: `${session.label} removed`,
+    failed: 'Not removed',
+  });
+});
+
+/* ---------- Service dialog ---------- */
+
+// Common jobs with typical intervals, to save typing. The manual decides.
+const IDEAS = [
+  ['Oil and filter', 100, 12],
+  ['Fuel filter', 200, 12],
+  ['Impeller', 200, 12],
+  ['Gearbox oil', 200, 24],
+  ['Drive belt', 400, 24],
+  ['Anodes', null, 12],
+];
+
+let serviceEdit = null; // { engine, service, initial }
+
+function openServiceEditor(engine, service = null) {
+  const label = labelOf(engine);
+  const initial = {
+    name: service ? service.name : '',
+    hours: service?.everyHours ?? '',
+    months: service?.everyMonths ?? '',
+    'done-hours': editableHours(service ? service.doneRunTime : engine.runTime),
+    'done-date': localDate(service ? new Date(service.doneAt) : new Date()),
+  };
+  serviceEdit = { engine, service, initial };
+  $('service-editor-title').textContent = service
+    ? `Edit ${service.name}`
+    : `Service reminder for ${label}`;
+  Object.entries(initial).forEach(([field, value]) => {
+    $(`service-${field}`).value = value;
+    $(`service-${field}`).setAttribute('aria-invalid', 'false');
+  });
+  $('service-done-date').max = localDate();
+  $('service-editor-ideas').hidden = !!service;
+  $('service-editor-remove').hidden = !service;
+  $('service-editor-error').textContent = '';
+  $('service-editor-save').disabled = false;
+  $('service-editor').showModal();
+}
+
+IDEAS.forEach(([name, hours, months]) => {
+  const idea = document.createElement('button');
+  idea.type = 'button';
+  idea.className = 'button';
+  idea.textContent = name;
+  idea.addEventListener('click', () => {
+    $('service-name').value = name;
+    $('service-hours').value = hours ?? '';
+    $('service-months').value = months ?? '';
+    $('service-name').setAttribute('aria-invalid', 'false');
+    $('service-editor-error').textContent = '';
+  });
+  $('service-editor-ideas').append(idea);
+});
+
+$('service-editor-cancel').addEventListener('click', () =>
+  $('service-editor').close(),
+);
+$('service-editor').addEventListener('close', () => {
+  if (!$('service-editor').open) serviceEdit = null;
+});
+
+// Returns what the form describes, or the problem and where it is.
+function readServiceForm() {
+  const value = (field) => $(`service-${field}`).value;
+  const name = value('name').trim();
+  if (!name) return { field: 'name', problem: 'Type what needs doing.' };
+  const everyHours = parseInterval(value('hours'));
+  if (Number.isNaN(everyHours) || everyHours > 100000) {
+    return { field: 'hours', problem: 'Type hours as a number, like 100.' };
+  }
+  const everyMonths = parseInterval(value('months'));
+  if (
+    everyMonths !== null &&
+    (!Number.isInteger(everyMonths) || everyMonths > 600)
+  ) {
+    return { field: 'months', problem: 'Type whole months, like 12.' };
+  }
+  if (everyHours === null && everyMonths === null) {
+    return { field: 'hours', problem: 'Fill in hours, months or both.' };
+  }
+  const newHours = value('done-hours') !== serviceEdit.initial['done-hours'];
+  if (newHours && parseHours(value('done-hours')) === null) {
+    return {
+      field: 'done-hours',
+      problem: 'Type hours, like 1250.5 or 1250:30.',
+    };
+  }
+  // More than a rounding error above the total. Correcting the total later would
+  // move the reminder too, so that comes first.
+  const total = serviceEdit.engine.runTime;
+  if (newHours && parseHours(value('done-hours')) > total + 60) {
+    return {
+      field: 'done-hours',
+      problem: `The engine has only run ${duration(total)}. If that’s wrong, correct its total with Edit engine first.`,
+    };
+  }
+  if (!value('done-date')) {
+    return { field: 'done-date', problem: 'Choose when it was last done.' };
+  }
+  if (
+    value('done-date') !== serviceEdit.initial['done-date'] &&
+    !(new Date(`${value('done-date')}T00:00:00`) <= new Date())
+  ) {
+    return { field: 'done-date', problem: 'Choose today or an earlier day.' };
+  }
+  return { service: { name, everyHours, everyMonths } };
+}
+
+// When it was last done, or undefined if that wasn't changed. An untouched
+// field keeps its exact stored value.
+function readServiceDone() {
+  const { service, initial } = serviceEdit;
+  const value = (field) => $(`service-${field}`).value;
+  const newHours = value('done-hours') !== initial['done-hours'];
+  const newDate = value('done-date') !== initial['done-date'];
+  if (!newHours && !newDate) return undefined;
+  const done = {};
+  if (newHours) done.runTime = parseHours(value('done-hours'));
+  else if (service) done.runTime = service.doneRunTime;
+  if (newDate) {
+    done.date = new Date(`${value('done-date')}T12:00:00`).toISOString();
+  } else if (service) done.date = service.doneAt;
+  return done;
+}
+
+$('service-editor').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const session = serviceEdit;
+  const { engine, service } = session;
+  const form = readServiceForm();
+  ['name', 'hours', 'months', 'done-hours', 'done-date'].forEach((field) =>
+    $(`service-${field}`).setAttribute(
+      'aria-invalid',
+      String(form.field === field),
+    ),
+  );
+  $('service-editor-error').textContent = form.problem || '';
+  if (form.problem) {
+    $(`service-${form.field}`).focus();
+    return;
+  }
+  const body = { ...form.service, done: readServiceDone() };
+  // Somebody may have marked the job done meanwhile.
+  if (service && body.done) body.doneId = service.doneId;
+  await submitDialog({
+    name: 'service-editor',
+    isOpen: () => serviceEdit === session,
+    send: () =>
+      service
+        ? updateService(engine, service.id, body)
+        : addService(engine, body),
+    done: `${form.service.name} saved`,
+    failed: 'Not saved',
+  });
+});
+
+$('service-editor-remove').addEventListener('click', async () => {
+  const session = serviceEdit;
+  const { engine, service } = session;
+  await submitDialog({
+    name: 'service-editor',
+    isOpen: () => serviceEdit === session,
+    send: () => removeService(engine, service.id),
+    done: ({ engine: latest, removed }) => {
+      const { name, everyHours, everyMonths, doneRunTime, doneAt } = removed;
+      const restore = async () => {
+        const done = { runTime: doneRunTime, date: doneAt };
+        await addService(latest, { name, everyHours, everyMonths, done });
+        return `${name} reminder restored`;
+      };
+      showToast(`${name} reminder removed`, () =>
+        runUndo(`${engine.path} ${service.id}`, restore),
+      );
+    },
     failed: 'Not removed',
   });
 });

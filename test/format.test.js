@@ -60,6 +60,45 @@ describe('web app formatting', function () {
     assert.equal(ago('nonsense'), '');
   });
 
+  it('says when service is due', function () {
+    const now = Date.parse('2026-06-01T00:00:00Z');
+    const when = (state, hours, days) =>
+      format.serviceWhen(
+        {
+          state,
+          remaining: hours === null ? null : hours * 3600,
+          dueAt:
+            days === null ? null : new Date(now + days * 864e5).toISOString(),
+        },
+        now,
+      );
+    assert.equal(when('ok', 40.9, null), 'In 40 h');
+    assert.equal(when('soon', 9.57, 90), 'In 9.5 h or 3 months');
+    assert.equal(when('ok', null, 21), 'In 3 weeks');
+    assert.equal(when('ok', null, 1), 'In 1 day');
+    assert.equal(when('due', 0, null), 'Due now');
+    assert.equal(when('due', -12, 40), 'Overdue by 12 h');
+    assert.equal(when('due', -12, -3), 'Overdue by 12 h and 3 days');
+  });
+
+  it('puts the most urgent service first', function () {
+    const order = [
+      { id: 'a', state: 'ok', progress: 0.2 },
+      { id: 'b', state: 'due', progress: 1 },
+      { id: 'c', state: 'ok', progress: 0.8 },
+      { id: 'd', state: 'soon', progress: 0.95 },
+    ].sort(format.byUrgency);
+    assert.equal(order.map((s) => s.id).join(''), 'bdca');
+  });
+
+  it('reads optional intervals', function () {
+    assert.equal(format.parseInterval(' '), null);
+    assert.equal(format.parseInterval('12,5'), 12.5);
+    ['0', '-5', 'x', '1 2'].forEach((text) =>
+      assert.ok(Number.isNaN(format.parseInterval(text)), text),
+    );
+  });
+
   it('reads hours the way people type them', function () {
     const { parseHours } = format;
     assert.equal(parseHours('4213.5'), 15168600);

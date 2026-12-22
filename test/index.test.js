@@ -1269,13 +1269,19 @@ describe('signalk-engine-hours plugin', function () {
       return JSON.parse(JSON.stringify(engines));
     }
 
-    async function call(route, { path: enginePath, body, query } = {}) {
+    async function call(
+      route,
+      { path: enginePath, service, body, query } = {},
+    ) {
       let sent = query || {};
       // Edits name the revision shown, which these tests mostly don't care about.
-      if (!query && /^(PATCH|DELETE) \/engines\/:path$/.test(route)) {
+      if (!query && !/^GET|\/(reset|undo|done)$/.test(route)) {
         const shown = (await listed()).find((e) => e.path === enginePath);
         if (shown) sent = { revision: shown.revision };
         if (shown && body && 'runTimeTrip' in body) body.tripId = shown.tripId;
+        if (shown && service && body && body.done) {
+          body.doneId = shown.services.find((e) => e.id === service)?.doneId;
+        }
       }
       return new Promise((resolve) => {
         let status = 200;
@@ -1288,7 +1294,10 @@ describe('signalk-engine-hours plugin', function () {
             resolve({ status, body: JSON.parse(JSON.stringify(payload)) });
           },
         };
-        routes[route]({ params: { path: enginePath }, query: sent, body }, res);
+        routes[route](
+          { params: { path: enginePath, service }, query: sent, body },
+          res,
+        );
       });
     }
 
@@ -1315,6 +1324,7 @@ describe('signalk-engine-hours plugin', function () {
           revision: body.engines[0].revision,
           running: true,
           lastRun: ts(60),
+          services: [],
         },
       ]);
     });
@@ -1584,6 +1594,7 @@ describe('signalk-engine-hours plugin', function () {
       const attempts = [
         ['PATCH /engines/:path', { runTimeTrip: 0 }],
         ['PATCH /engines/:path', { name: 'B', runTime: 5 }],
+        ['POST /engines/:path/services', { name: 'Oil', everyHours: 1 }],
         ['DELETE /engines/:path', undefined],
       ];
       for (let i = 0; i < attempts.length; i += 1) {
@@ -2097,6 +2108,341 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal((await listed())[0].name, 'Volvo');
     });
 
+    describe('service reminders', function () {
+      const SERVICES = '/engines/:path/services';
+      const PATH = 'notifications.propulsion.main.service.oil-and-filter';
+
+      function notifications() {
+        return app.handleMessage
+          .getCalls()
+          .flatMap((c) => c.args[1].updates[0].values || [])
+          .filter((v) => v.path === PATH)
+          .map((v) => v.value.state);
+      }
+
+      async function addOil(extra) {
+        const { body } = await call(`POST ${SERVICES}`, {
+          path: MAIN,
+          body: { name: 'Oil and filter', everyHours: 1, ...extra },
+        });
+        return body.engine.services[0];
+      }
+
+      const currentDoneId = async () => (await listed())[0].services[0].doneId;
+      const send = (action) => (doneId) =>
+        call(`POST ${SERVICES}/:service/${action}`, {
+          path: MAIN,
+          service: 'oil-and-filter',
+          body: { doneId },
+        });
+      const finish = send('done');
+      const undoFinish = send('undo');
+
+      it('notifies as the job comes due and clears when it is done', async function () {
+        run(MAIN, 60);
+        const added = await addOil();
+        assert.equal(added.id, 'oil-and-filter');
+        assert.equal(added.remaining, 3600);
+        assert.deepEqual(notifications(), []);
+
+        for (let at = 120; at <= 60 + 3600; at += 60) {
+          deltaCallback(makeDelta(MAIN, 100, ts(at)));
+        }
+        assert.deepEqual(notifications(), ['alert', 'warn']);
+        assert.equal((await listed())[0].services[0].state, 'due');
+
+        const doneId = await currentDoneId();
+        const { body } = await finish(doneId);
+        assert.equal(body.engine.services[0].state, 'ok');
+        assert.deepEqual(notifications(), ['alert', 'warn', 'normal']);
+
+        assert.equal((await undoFinish(doneId)).body.undone, true);
+        assert.equal((await listed())[0].services[0].state, 'due');
+      });
+
+      it('sends a notification again that the server did not take', async function () {
+        run(MAIN, 60);
+        const clock = sinon.useFakeTimers({
+          now: baseMs,
+          toFake: ['setTimeout', 'clearTimeout'],
+        });
+        try {
+          app.handleMessage.throws(new Error('busy'));
+          await addOil({ done: { date: '2020-01-01' }, everyMonths: 12 });
+          app.handleMessage.resetBehavior();
+          app.handleMessage.resetHistory();
+          clock.tick(60 * 1000);
+          assert.deepEqual(notifications(), ['warn']);
+        } finally {
+          clock.restore();
+        }
+      });
+
+      it('clears the notification when the reminder or engine goes', async function () {
+        run(MAIN, 60);
+        await addOil({ done: { date: '2020-01-01' }, everyMonths: 12 });
+        await call(`DELETE ${SERVICES}/:service`, {
+          path: MAIN,
+          service: 'oil-and-filter',
+        });
+        assert.deepEqual(notifications(), ['warn', 'normal']);
+        assert.deepEqual((await listed())[0].services, []);
+
+        await addOil({ done: { date: '2020-01-01' }, everyMonths: 12 });
+        await call('DELETE /engines/:path', { path: MAIN });
+        assert.deepEqual(notifications(), ['warn', 'normal', 'warn', 'normal']);
+      });
+
+      it('keeps notifications right across a restart', async function () {
+        const overdue = { done: { date: '2020-01-01' }, everyMonths: 12 };
+        run(MAIN, 60);
+        await addOil(overdue);
+        plugin.stop();
+        await start({});
+        assert.deepEqual(notifications(), ['warn', 'warn']);
+
+        // Done just as the plugin restarts: the old warning must not stay.
+        const finishing = finish(await currentDoneId());
+        await new Promise(setImmediate);
+        plugin.stop();
+        await finishing;
+        await start({});
+        assert.equal((await listed())[0].services[0].state, 'ok');
+        assert.deepEqual(notifications(), ['warn', 'warn', 'normal']);
+      });
+
+      it('updates the notification when the engine is renamed', async function () {
+        const texts = () =>
+          app.handleMessage
+            .getCalls()
+            .flatMap((c) => c.args[1].updates[0].values || [])
+            .filter((v) => v.path === PATH)
+            .map((v) => v.value.message);
+        run(MAIN, 60);
+        await addOil({ done: { date: '2020-01-01' }, everyMonths: 12 });
+        await call('PATCH /engines/:path', {
+          path: MAIN,
+          body: { name: 'Volvo' },
+        });
+        assert.deepEqual(texts(), [
+          'Oil and filter is due (Main)',
+          'Oil and filter is due (Volvo)',
+        ]);
+      });
+
+      it('refuses hours above the total, and unreadable values', async function () {
+        run(MAIN, 60);
+        const bad = [{ runTime: 7200 }, 'yesterday', { date: '+275760-09-13' }];
+        const answers = await Promise.all(
+          bad.map((done) =>
+            call(`POST ${SERVICES}`, {
+              path: MAIN,
+              body: { name: 'Oil', everyMonths: 12, done },
+            }),
+          ),
+        );
+        assert.deepEqual(
+          answers.map(({ status }) => status),
+          [400, 400, 400],
+        );
+        assert.deepEqual((await listed())[0].services, []);
+      });
+
+      it('is unaffected by correcting the total', async function () {
+        run(MAIN, 60);
+        await addOil();
+        await call('PATCH /engines/:path', {
+          path: MAIN,
+          body: { runTime: 4200 * 3600 },
+        });
+        assert.equal((await listed())[0].services[0].remaining, 3600);
+        await new Promise((resolve) => {
+          const res = { status: () => res, send: resolve };
+          routes['PUT /hours'](
+            { body: { paths: [{ path: MAIN, runTime: 5, runTimeTrip: 0 }] } },
+            res,
+          );
+        });
+        assert.equal((await listed())[0].services[0].remaining, 3600);
+      });
+
+      it('can undo after the total was corrected far down', async function () {
+        run(MAIN, 60);
+        const patch = (runTime) =>
+          call('PATCH /engines/:path', { path: MAIN, body: { runTime } });
+        await patch(4200 * 3600);
+        await addOil();
+        run(MAIN, 60);
+        await patch(10);
+        const before = (await listed())[0].services[0].remaining;
+        const doneId = await currentDoneId();
+        await finish(doneId);
+        // A correction in between moves the earlier interval as well.
+        await patch(20);
+        await undoFinish(doneId);
+        assert.equal((await listed())[0].services[0].remaining, before);
+      });
+
+      it('marks a job done once, however often the request arrives', async function () {
+        run(MAIN, 60);
+        await addOil();
+        const first = await currentDoneId();
+        deltaCallback(makeDelta(MAIN, 100, ts(120)));
+        await finish(first);
+        deltaCallback(makeDelta(MAIN, 100, ts(180)));
+        assert.equal((await finish(first)).status, 200);
+        assert.equal((await listed())[0].services[0].doneRunTime, 120);
+
+        await plugin.stop();
+        await start(defaultOptions);
+        assert.equal((await undoFinish(first)).body.undone, true);
+        assert.equal((await listed())[0].services[0].doneRunTime, 60);
+        assert.equal((await undoFinish(first)).body.undone, false);
+        assert.equal((await finish(first)).status, 409);
+
+        // Not done yet: nothing to undo, and it can still be marked done.
+        const second = await currentDoneId();
+        assert.equal((await undoFinish(second)).body.undone, false);
+        assert.equal(await currentDoneId(), second);
+        assert.equal((await finish(undefined)).status, 400);
+      });
+
+      it('lists the finished interval for a day, and undoes it no longer than that', async function () {
+        const clock = sinon.useFakeTimers({ now: baseMs, toFake: ['Date'] });
+        try {
+          run(MAIN, 60);
+          await addOil();
+          const last = async () => (await listed())[0].services[0].lastDone;
+          assert.equal(await last(), null);
+          const doneId = await currentDoneId();
+          await finish(doneId);
+          assert.equal((await last()).id, doneId);
+          clock.tick(24 * 3600 * 1000);
+          assert.equal(await last(), null);
+          assert.equal((await undoFinish(doneId)).body.undone, false);
+          clock.setSystemTime(baseMs + 24 * 3600 * 1000 - 1);
+          assert.equal((await undoFinish(doneId)).body.undone, true);
+        } finally {
+          clock.restore();
+        }
+      });
+
+      it('refuses to change reminders of an engine edited since', async function () {
+        run(MAIN, 60);
+        const query = { revision: (await listed())[0].revision };
+        await addOil();
+        const before = (await listed())[0].services;
+        const body = { name: 'Oil', everyHours: 5 };
+        const service = 'oil-and-filter';
+        const results = await Promise.all([
+          call(`POST ${SERVICES}`, { path: MAIN, query, body }),
+          call(`PUT ${SERVICES}/:service`, {
+            path: MAIN,
+            service,
+            query,
+            body,
+          }),
+          call(`DELETE ${SERVICES}/:service`, { path: MAIN, service, query }),
+        ]);
+        results.forEach(({ status }) => assert.equal(status, 409));
+        assert.deepEqual((await listed())[0].services, before);
+      });
+
+      it('leaves an edited interval alone', async function () {
+        run(MAIN, 60);
+        await addOil();
+        const first = await currentDoneId();
+        await finish(first);
+        const edit = (extra) =>
+          call(`PUT ${SERVICES}/:service`, {
+            path: MAIN,
+            service: 'oil-and-filter',
+            body: { name: 'Oil', everyHours: 2, ...extra },
+          });
+        const second = await currentDoneId();
+        await edit({});
+        assert.equal(await currentDoneId(), second);
+        await edit({ done: { runTime: 30 } });
+        assert.equal((await undoFinish(first)).body.undone, false);
+        assert.equal((await finish(second)).status, 409);
+        assert.equal((await listed())[0].services[0].doneRunTime, 30);
+      });
+
+      it('refuses to correct an interval that has ended meanwhile', async function () {
+        run(MAIN, 60);
+        await addOil();
+        const [{ revision, services }] = await listed();
+        await finish(services[0].doneId);
+        const edit = (extra) =>
+          call(`PUT ${SERVICES}/:service`, {
+            path: MAIN,
+            service: 'oil-and-filter',
+            query: { revision },
+            body: { name: 'Oil', everyHours: 2, ...extra },
+          });
+        const { doneId } = services[0];
+        const done = { runTime: 30 };
+        assert.equal((await edit({ done, doneId })).status, 409);
+        assert.equal((await edit({ done })).status, 409);
+        assert.equal((await edit({})).status, 200);
+        const removed = await call(`DELETE ${SERVICES}/:service`, {
+          path: MAIN,
+          service: 'oil-and-filter',
+        });
+        assert.equal(removed.body.removed.doneRunTime, 60);
+      });
+
+      it('edits a reminder and survives a restart', async function () {
+        run(MAIN, 60);
+        await addOil();
+        await call(`PUT ${SERVICES}/:service`, {
+          path: MAIN,
+          service: 'oil-and-filter',
+          body: {
+            name: 'Oil',
+            everyHours: null,
+            everyMonths: 6,
+            done: { runTime: 30, date: '2026-01-05' },
+          },
+        });
+        await plugin.stop();
+        await start(defaultOptions);
+        await new Promise((r) => setTimeout(r, 100));
+        const [service] = (await listed())[0].services;
+        assert.equal(service.id, 'oil-and-filter');
+        assert.equal(service.name, 'Oil');
+        assert.equal(service.everyHours, null);
+        assert.equal(service.everyMonths, 6);
+        assert.equal(service.doneRunTime, 30);
+        assert.equal(service.dueAt, '2026-07-05T00:00:00.000Z');
+      });
+
+      it('rejects invalid reminders', async function () {
+        run(MAIN, 60);
+        const invalid = [
+          {},
+          { name: 'x' },
+          { name: ' ', everyHours: 5 },
+          { name: 'x', everyHours: 0 },
+          { name: 'x', everyHours: '5' },
+          { name: 'x', everyMonths: 1.5 },
+          { name: 'x', everyHours: 5, done: { date: 'never' } },
+          { name: 'x', everyHours: 5, done: { runTime: 'x' } },
+        ];
+        const results = await Promise.all(
+          invalid.map((body) => call(`POST ${SERVICES}`, { path: MAIN, body })),
+        );
+        results.forEach(({ status }, i) =>
+          assert.equal(status, 400, JSON.stringify(invalid[i])),
+        );
+        const missing = await call(`DELETE ${SERVICES}/:service`, {
+          path: MAIN,
+          service: 'nope',
+        });
+        assert.equal(missing.status, 404);
+      });
+    });
+
     it('declares access levels where the server supports them', async function () {
       const declared = {};
       const router = fakeRouter({});
@@ -2114,6 +2460,8 @@ describe('signalk-engine-hours plugin', function () {
         'get /engines': 'readonly',
         'post /engines/:path/trip/reset': 'readwrite',
         'post /engines/:path/trip/undo': 'readwrite',
+        'post /engines/:path/services/:service/done': 'readwrite',
+        'post /engines/:path/services/:service/undo': 'readwrite',
       });
     });
   });
