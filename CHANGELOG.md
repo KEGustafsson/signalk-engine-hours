@@ -13,7 +13,7 @@
   was opened
 - fix: switching between revolutions and state keeps the logged hours
 - fix: an engine whose data goes silent is shown as stopped
-- fix: an unreadable `engines.json` is kept as `engines.json.corrupt`
+- fix: an unreadable `engines.json` is kept as `engines.json.corrupt-<time>`
 
 ## 1.7.0
 

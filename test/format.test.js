@@ -14,6 +14,7 @@ describe('web app formatting', function () {
     assert.equal(name('0'), 'Engine 0');
     assert.equal(name('genSet_1'), 'Gen set 1');
     assert.equal(name('engine2'), 'Engine 2');
+    assert.equal(name('constructor'), 'Constructor');
     assert.equal(name(''), 'Engine');
     assert.equal(format.engineName({ id: 'port', name: 'Volvo' }), 'Volvo');
   });

@@ -3,13 +3,10 @@
 export const HOUR = 3600;
 const DAY = 24 * HOUR;
 
-const KNOWN_NAMES = { port: 'Port', starboard: 'Starboard', main: 'Main' };
-
 // "port" -> "Port", "0" -> "Engine 0", "genSet_1" -> "Gen set 1"
 export function engineName(engine) {
   if (engine.name) return engine.name;
   const id = String(engine.id || '');
-  if (KNOWN_NAMES[id]) return KNOWN_NAMES[id];
   if (/^\d+$/.test(id)) return `Engine ${id}`;
   const words = id
     .replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -22,8 +19,8 @@ export function engineName(engine) {
 
 // Port on the left, starboard on the right, like looking forward on the boat.
 export function byPosition(a, b) {
-  const rank = { port: -1, starboard: 1 };
-  return (rank[a.id] || 0) - (rank[b.id] || 0);
+  const rank = ({ id }) => Number(id === 'starboard') - Number(id === 'port');
+  return rank(a) - rank(b);
 }
 
 // Hour meters never round up: 99.99 h still reads 99.9.

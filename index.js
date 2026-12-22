@@ -1,4 +1,4 @@
-const { copyFile, readFile, writeFile, rename } = require('fs/promises');
+const { readFile, writeFile, rename } = require('fs/promises');
 const { join } = require('path');
 const { version } = require('./package.json');
 
@@ -77,6 +77,15 @@ module.exports = function createPlugin(app) {
     return writePromise;
   }
 
+  // The next save would overwrite a file that can't be read. Move it aside first
+  // (saves queue behind this) so its hours can still be recovered by hand.
+  function setAsideEnginesFile() {
+    writePromise = writePromise
+      .catch(() => {})
+      .then(() => rename(enginesFile, `${enginesFile}.corrupt-${Date.now()}`))
+      .catch((err) => app.debug(`Could not keep file: ${err.message}`));
+  }
+
   function scheduleDebouncedWrite() {
     writeDirty = true;
     if (!writeTimer) {
@@ -128,6 +137,17 @@ module.exports = function createPlugin(app) {
       const other = item.path.match(MONITORED_PATH);
       return other && other[1] === match[1] && !lastSeen.has(item.path);
     });
+  }
+
+  // Two stored entries can share an engine id (one per monitored path, from
+  // before switching carried hours over). Both map to the same Signal K paths,
+  // so only the one being monitored may publish.
+  function isPublisher(engine) {
+    const id = engine.path.split('.')[1];
+    const same = engines.paths.filter((item) => item.path.split('.')[1] === id);
+    const leaf = monitorPath.split('.').pop();
+    const monitored = same.find((item) => item.path.split('.').pop() === leaf);
+    return engine === (monitored || same[0]);
   }
 
   // `running` alone goes stale when the ignition also powers the sensor: the
@@ -210,6 +230,7 @@ module.exports = function createPlugin(app) {
         app.debug(`Cannot extract engine name from path: ${engine.path}`);
         return;
       }
+      if (!isPublisher(engine)) return;
       const engineName = matches[1];
       app.handleMessage(plugin.id, {
         context: `vessels.${app.selfId}`,
@@ -294,14 +315,11 @@ module.exports = function createPlugin(app) {
             };
           } else {
             app.debug('Invalid data structure in engines.json');
+            setAsideEnginesFile();
           }
         } catch (parseError) {
           app.debug(`Error parsing engines.json: ${parseError.message}`);
-          // The next save would overwrite the file. Keep the unreadable copy so
-          // the hours in it can still be recovered by hand.
-          copyFile(enginesFile, `${enginesFile}.corrupt`).catch((err) =>
-            app.debug(`Could not keep corrupt file: ${err.message}`),
-          );
+          setAsideEnginesFile();
           return;
         }
         const numberEngines = engines.paths.length;
@@ -445,13 +463,36 @@ module.exports = function createPlugin(app) {
       };
     }
 
-    // Persists a change to one engine, then answers with `body`.
-    function saveAndSend(res, body) {
-      updateStatus();
+    // Applies `changes` to the engine and returns a function that takes them
+    // back. Running time counted in between is kept either way.
+    function applyChanges(engine, changes) {
+      const before = { ...engine };
+      Object.assign(engine, changes);
+      return () => {
+        Object.keys(changes).forEach((key) => {
+          const counted =
+            typeof changes[key] === 'number'
+              ? engine[key] - changes[key]
+              : null;
+          Object.assign(engine, {
+            [key]: counted === null ? before[key] : before[key] + counted,
+          });
+        });
+      };
+    }
+
+    // Persists a change that was just applied. The answer matches what is
+    // stored: `undo` runs if saving fails, `done` returns the reply if it works.
+    function saveAndSend(res, undo, done) {
       writeToPersistentStore(engines)
-        .then(() => res.json(body()))
+        .then(() => {
+          const reply = done();
+          updateStatus();
+          res.json(reply);
+        })
         .catch((err) => {
           app.debug(`Write error: ${err.message}`);
+          undo();
           res.status(500).json({ message: 'Failed to save data' });
         });
     }
@@ -472,19 +513,31 @@ module.exports = function createPlugin(app) {
       });
     });
 
-    // Sets the trip counter. Everyday action, so it only needs write access.
+    // Sets the trip counter to `runTime`, or adds `add` to it (used to undo a
+    // reset without losing time counted since). Everyday action, so it only
+    // needs write access.
     access('readwrite').put(
       '/engines/:path/trip',
       withEngine((engine, req, res) => {
-        const runTime = req.body && req.body.runTime;
-        if (!isDuration(runTime)) {
-          res.status(400).json({ message: 'runTime must be seconds >= 0' });
+        const { runTime, add } = req.body || {};
+        const value = runTime === undefined ? add : runTime;
+        if (
+          !isDuration(value) ||
+          (runTime !== undefined && add !== undefined)
+        ) {
+          res
+            .status(400)
+            .json({ message: 'Send either runTime or add, in seconds >= 0' });
           return;
         }
         const previous = engine.runTimeTrip;
-        Object.assign(engine, { runTimeTrip: runTime });
-        reportData(engine, { stampNow: true });
-        saveAndSend(res, () => ({ previous, engine: describeEngine(engine) }));
+        const undo = applyChanges(engine, {
+          runTimeTrip: runTime === undefined ? previous + add : runTime,
+        });
+        saveAndSend(res, undo, () => {
+          reportData(engine, { stampNow: true });
+          return { previous, engine: describeEngine(engine) };
+        });
       }),
     );
 
@@ -506,23 +559,36 @@ module.exports = function createPlugin(app) {
           res.status(400).json({ message: 'Invalid engine data' });
           return;
         }
-        if (has('name')) {
-          Object.assign(engine, { name: sanitizeName(body.name) });
-        }
+        const changes = {};
+        if (has('name')) changes.name = sanitizeName(body.name);
         counters.forEach((key) => {
-          Object.assign(engine, { [key]: body[key] });
+          changes[key] = body[key];
         });
-        if (counters.length) reportData(engine, { stampNow: true });
-        saveAndSend(res, () => ({ engine: describeEngine(engine) }));
+        saveAndSend(res, applyChanges(engine, changes), () => {
+          if (counters.length) reportData(engine, { stampNow: true });
+          return { engine: describeEngine(engine) };
+        });
       }),
     );
 
     router.delete(
       '/engines/:path',
       withEngine((engine, req, res) => {
+        const index = engines.paths.indexOf(engine);
         engines.paths = engines.paths.filter((item) => item !== engine);
-        clearReportTimer(engine.path);
-        saveAndSend(res, () => ({ removed: engine.path }));
+        const undo = () => {
+          // It may have reported again meanwhile: put its hours back first.
+          engines.paths = engines.paths.filter(
+            (item) => item.path !== engine.path,
+          );
+          engines.paths.splice(index, 0, engine);
+        };
+        saveAndSend(res, undo, () => {
+          if (!engines.paths.some((item) => item.path === engine.path)) {
+            clearReportTimer(engine.path);
+          }
+          return { removed: engine.path };
+        });
       }),
     );
 

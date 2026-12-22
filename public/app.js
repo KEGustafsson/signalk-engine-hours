@@ -1,4 +1,5 @@
 import {
+  addToTrip,
   getAccess,
   getEngines,
   removeEngine,
@@ -26,6 +27,7 @@ const cards = new Map(); // engine path -> { root, parts, engine }
 let access = { signedIn: true, trip: true, admin: true };
 let accessIsStale = true; // look it up again on the next successful load
 let boatMode = null;
+const resetting = new Set(); // paths of engines whose trip is being reset
 let refreshTimer = null;
 let latestRequest = 0;
 
@@ -161,7 +163,7 @@ function renderCard(engine, label) {
   setText(parts.last, last);
 
   parts.reset.hidden = !access.trip;
-  parts.reset.disabled = engine.runTimeTrip === 0;
+  parts.reset.disabled = engine.runTimeTrip === 0 || resetting.has(engine.path);
   parts.reset.setAttribute('aria-label', `Reset trip hours for ${label}`);
   parts.edit.hidden = !access.admin;
   parts.edit.setAttribute('aria-label', `Edit ${label}`);
@@ -196,7 +198,7 @@ function setLink(state, text) {
   setText($('link'), text);
 }
 
-async function explain(error) {
+async function explain(error, isCurrent) {
   accessIsStale = true;
   if (error.kind === 'offline' || error.kind === 'server') {
     setLink('lost', 'No connection');
@@ -212,7 +214,9 @@ async function explain(error) {
   $('engines').replaceChildren();
   cards.clear();
   if (error.kind === 'denied') {
-    access = await getAccess();
+    const latestAccess = await getAccess();
+    if (!isCurrent()) return;
+    access = latestAccess;
     if (access.signedIn) {
       showNotice(
         'This account can’t see engine hours',
@@ -238,15 +242,15 @@ async function refresh() {
   clearTimeout(refreshTimer);
   latestRequest += 1;
   const request = latestRequest;
+  const isCurrent = () => request === latestRequest;
   try {
     const data = await getEngines();
-    if (accessIsStale) {
-      access = await getAccess();
-      accessIsStale = false;
-      $('sign-in').hidden = access.signedIn;
-    }
+    const latestAccess = accessIsStale ? await getAccess() : access;
     // A newer request, or a change made meanwhile, makes this answer outdated.
-    if (request !== latestRequest) return;
+    if (!isCurrent()) return;
+    access = latestAccess;
+    accessIsStale = false;
+    $('sign-in').hidden = access.signedIn;
     boatMode = data.mode;
     applyDisplay();
     render(data.engines);
@@ -264,10 +268,10 @@ async function refresh() {
       );
     }
   } catch (error) {
-    if (request !== latestRequest) return;
-    await explain(error);
+    if (!isCurrent()) return;
+    await explain(error, isCurrent);
   }
-  if (request === latestRequest && !document.hidden) {
+  if (isCurrent() && !document.hidden) {
     refreshTimer = setTimeout(refresh, REFRESH_MS);
   }
 }
@@ -277,18 +281,21 @@ async function refresh() {
 const labelOf = (engine) => cards.get(engine.path)?.parts.name.textContent;
 
 async function resetTrip(engine) {
+  if (resetting.has(engine.path)) return;
   const label = labelOf(engine);
+  const button = cards.get(engine.path).parts.reset;
+  // A second tap would find an empty trip and spoil the undo.
+  resetting.add(engine.path);
+  button.disabled = true;
   try {
     const { previous } = await setTrip(engine.path, 0);
-    showToast(`${label} trip reset`, async () => {
-      // Add back what was cleared on top of anything counted since.
-      const { engines } = await getEngines();
-      const now = engines.find((item) => item.path === engine.path);
-      if (now) await setTrip(engine.path, now.runTimeTrip + previous);
-    });
+    // Added on top of anything counted since the reset.
+    showToast(`${label} trip reset`, () => addToTrip(engine.path, previous));
   } catch (error) {
     showToast(`Trip not reset. ${error.message}.`);
+    button.disabled = false;
   }
+  resetting.delete(engine.path);
   refresh();
 }
 
@@ -307,7 +314,28 @@ $('toast-undo').addEventListener('click', async () => {
 
 /* ---------- Edit dialog ---------- */
 
+// What each dialog is open for. An answer that arrives after its dialog was
+// closed or reopened finds a different object here and leaves the dialog alone.
 let editing = null; // { engine, label, initial }
+let removing = null; // { engine, label }
+
+// Runs a dialog's request and shows how it went.
+async function submitDialog({ name, isOpen, send, done, failed }) {
+  const button = $(name === 'editor' ? 'editor-save' : 'remover-confirm');
+  button.disabled = true;
+  try {
+    await send();
+    if (isOpen()) $(name).close();
+    showToast(done);
+    refresh();
+  } catch (error) {
+    const problem = `${failed}. ${error.message}.`;
+    if (isOpen()) $(`${name}-error`).textContent = problem;
+    else showToast(problem);
+  } finally {
+    if (isOpen()) button.disabled = false;
+  }
+}
 
 const HOUR_FIELDS = [
   ['total', 'runTime'],
@@ -339,6 +367,7 @@ function openEditor(engine) {
   });
   HOUR_FIELDS.forEach(([field]) => showHint(field));
   $('editor-error').textContent = '';
+  $('editor-save').disabled = false;
   $('editor').showModal();
 }
 
@@ -346,10 +375,14 @@ HOUR_FIELDS.forEach(([field]) => {
   $(`edit-${field}`).addEventListener('input', () => showHint(field));
 });
 $('editor-cancel').addEventListener('click', () => $('editor').close());
+$('editor').addEventListener('close', () => {
+  if (!$('editor').open) editing = null;
+});
 
 $('editor').addEventListener('submit', async (event) => {
   event.preventDefault();
-  const { engine, label, initial } = editing;
+  const session = editing;
+  const { engine, label, initial } = session;
   const changes = {};
   const name = $('edit-name').value.trim();
   if (name !== initial.name) changes.name = name || null;
@@ -371,44 +404,41 @@ $('editor').addEventListener('submit', async (event) => {
     return;
   }
 
-  $('editor-save').disabled = true;
-  try {
-    await updateEngine(engine.path, changes);
-    $('editor').close();
-    showToast(`${name || label} saved`);
-    refresh();
-  } catch (error) {
-    $('editor-error').textContent = `Not saved. ${error.message}.`;
-  } finally {
-    $('editor-save').disabled = false;
-  }
+  await submitDialog({
+    name: 'editor',
+    isOpen: () => editing === session,
+    send: () => updateEngine(engine.path, changes),
+    done: `${name || label} saved`,
+    failed: 'Not saved',
+  });
 });
 
 $('editor-remove').addEventListener('click', () => {
   const { engine, label } = editing;
+  removing = { engine, label };
   $('editor').close();
   $('remover-title').textContent = `Remove ${label}?`;
   $('remover-text').textContent =
     `This erases its ${duration(engine.runTime)} for good. If the engine reports again, it comes back starting from zero.`;
   $('remover-error').textContent = '';
+  $('remover-confirm').disabled = false;
   $('remover').showModal();
 });
 $('remover-cancel').addEventListener('click', () => $('remover').close());
+$('remover').addEventListener('close', () => {
+  if (!$('remover').open) removing = null;
+});
 
 $('remover').addEventListener('submit', async (event) => {
   event.preventDefault();
-  const { engine, label } = editing;
-  $('remover-confirm').disabled = true;
-  try {
-    await removeEngine(engine.path);
-    $('remover').close();
-    showToast(`${label} removed`);
-    refresh();
-  } catch (error) {
-    $('remover-error').textContent = `Not removed. ${error.message}.`;
-  } finally {
-    $('remover-confirm').disabled = false;
-  }
+  const session = removing;
+  await submitDialog({
+    name: 'remover',
+    isOpen: () => removing === session,
+    send: () => removeEngine(session.engine.path),
+    done: `${session.label} removed`,
+    failed: 'Not removed',
+  });
 });
 
 /* ---------- Start ---------- */

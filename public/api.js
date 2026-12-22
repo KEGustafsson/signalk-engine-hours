@@ -15,6 +15,7 @@ async function request(url, method = 'GET', body = undefined) {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
   let response;
+  let text;
   try {
     response = await fetch(url, {
       method,
@@ -28,6 +29,8 @@ async function request(url, method = 'GET', body = undefined) {
             body: JSON.stringify(body),
           }),
     });
+    // Read it all here, so a connection lost halfway counts as offline too.
+    text = await response.text();
   } catch {
     throw new ApiError('offline', 'Can’t reach the boat’s server');
   } finally {
@@ -44,7 +47,7 @@ async function request(url, method = 'GET', body = undefined) {
     throw new ApiError('server', 'The server couldn’t save or load the hours');
   }
   try {
-    return await response.json();
+    return JSON.parse(text);
   } catch {
     // A disabled plugin can answer with a web page instead of data.
     throw new ApiError('missing', 'Not found');
@@ -56,6 +59,8 @@ const engineUrl = (path) => `${BASE}/engines/${encodeURIComponent(path)}`;
 export const getEngines = () => request(`${BASE}/engines`);
 export const setTrip = (path, runTime) =>
   request(`${engineUrl(path)}/trip`, 'PUT', { runTime });
+export const addToTrip = (path, add) =>
+  request(`${engineUrl(path)}/trip`, 'PUT', { add });
 export const updateEngine = (path, changes) =>
   request(engineUrl(path), 'PATCH', changes);
 export const removeEngine = (path) => request(engineUrl(path), 'DELETE');

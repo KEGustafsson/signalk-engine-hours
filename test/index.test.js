@@ -1264,6 +1264,50 @@ describe('signalk-engine-hours plugin', function () {
       );
     });
 
+    it('adds to the trip, so undo keeps time counted since', async function () {
+      run(MAIN, 60);
+      const trip = (body) =>
+        call('PUT /engines/:path/trip', { path: MAIN, body });
+      const { body } = await trip({ runTime: 0 });
+      deltaCallback(makeDelta(MAIN, 100, ts(90)));
+      const restored = await trip({ add: body.previous });
+      assert.equal(restored.body.engine.runTimeTrip, 90);
+      assert.equal((await trip({ runTime: 0, add: 5 })).status, 400);
+      assert.equal((await trip({ add: -5 })).status, 400);
+    });
+
+    it('takes a change back when it cannot be saved', async function () {
+      run(MAIN, 60);
+      await call('PATCH /engines/:path', { path: MAIN, body: { name: 'A' } });
+      const before = await listed();
+      await fs.rm(tmpDir, { recursive: true });
+      app.handleMessage.resetHistory();
+
+      const attempts = [
+        ['PUT /engines/:path/trip', { runTime: 0 }],
+        ['PATCH /engines/:path', { name: 'B', runTime: 5 }],
+        ['DELETE /engines/:path', undefined],
+      ];
+      for (let i = 0; i < attempts.length; i += 1) {
+        const [route, body] = attempts[i];
+        // eslint-disable-next-line no-await-in-loop
+        const { status } = await call(route, { path: MAIN, body });
+        assert.equal(status, 500);
+      }
+      assert.deepEqual(await listed(), before);
+      assert.equal(app.handleMessage.called, false);
+
+      // Time counted while a failing save was pending is kept.
+      const pending = call('PUT /engines/:path/trip', {
+        path: MAIN,
+        body: { runTime: 0 },
+      });
+      deltaCallback(makeDelta(MAIN, 100, ts(90)));
+      assert.equal((await pending).status, 500);
+      assert.equal((await listed())[0].runTimeTrip, 90);
+      await fs.mkdir(tmpDir);
+    });
+
     it('changes only the fields sent, keeping hours accrued meanwhile', async function () {
       run(MAIN, 60);
       deltaCallback(makeDelta(MAIN, 100, ts(120)));
@@ -1388,6 +1432,19 @@ describe('signalk-engine-hours plugin', function () {
       assert.deepEqual(hours(), [['propulsion.main.state', 560]]);
     });
 
+    it('publishes only the monitored one of two entries', async function () {
+      await startWithStored([
+        { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
+        { path: 'propulsion.main.state', runTime: 7, runTimeTrip: 5 },
+      ]);
+      const totals = app.handleMessage
+        .getCalls()
+        .flatMap((c) => c.args[1].updates[0].values || [])
+        .filter((v) => v.path === 'propulsion.main.runTime')
+        .map((v) => v.value);
+      assert.deepEqual(totals, [7]);
+    });
+
     it('prefers an engine already stored under the new path', async function () {
       await startWithStored([
         { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
@@ -1401,15 +1458,27 @@ describe('signalk-engine-hours plugin', function () {
     });
   });
 
-  it('keeps a copy of an unreadable engines file', async function () {
+  it('sets an unreadable engines file aside before saving again', async function () {
     const file = path.join(tmpDir, 'engines.json');
-    await fs.writeFile(file, '{"engines": {"paths": [{"runTi');
-    plugin.start(defaultOptions);
-    await new Promise((r) => setTimeout(r, 100));
-    assert.equal(
-      await fs.readFile(`${file}.corrupt`, 'utf-8'),
-      '{"engines": {"paths": [{"runTi',
-    );
+    const kept = async () => {
+      const names = await fs.readdir(tmpDir);
+      const name = names.find((item) => item.includes('.corrupt-'));
+      return name && fs.readFile(path.join(tmpDir, name), 'utf-8');
+    };
+    const broken = ['{"engines": {"paths": [{"runTi', '{"hours": 5}'];
+    for (let i = 0; i < broken.length; i += 1) {
+      /* eslint-disable no-await-in-loop */
+      await fs.writeFile(file, broken[i]);
+      plugin.start(defaultOptions);
+      await new Promise((r) => setTimeout(r, 100));
+      deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
+      await plugin.stop();
+      assert.equal(await kept(), broken[i]);
+      assert.match(await fs.readFile(file, 'utf-8'), /propulsion.main/);
+      await fs.rm(tmpDir, { recursive: true });
+      await fs.mkdir(tmpDir);
+      /* eslint-enable no-await-in-loop */
+    }
   });
 
   it('tells the admin UI what it is doing', async function () {
