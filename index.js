@@ -36,6 +36,10 @@ module.exports = function createPlugin(app) {
   let writePromise = Promise.resolve();
   let lastChange = Promise.resolve(); // settles when the latest change is saved
   let writeDirty = false;
+  // engines.json exists but couldn't be read, so it may still hold real hours.
+  let unreadable = false;
+  let started = false;
+  let stopping = Promise.resolve(); // settles when the previous run has saved
   let writeTimer = null;
   const metaPublished = new Set();
   // path -> arrival time (ms) of its latest delta in this session.
@@ -60,6 +64,18 @@ module.exports = function createPlugin(app) {
     reportTimers.clear();
   }
 
+  // Moves an unreadable engines.json aside, so its hours can still be recovered
+  // by hand. If that fails the save after it fails too, and the file stays.
+  async function keepUnreadable() {
+    if (!unreadable) return;
+    try {
+      await rename(enginesFile, `${enginesFile}.corrupt-${Date.now()}`);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    unreadable = false;
+  }
+
   // Saves queue up and run one at a time. Each writes the hours as they are when
   // it runs, and `undo` takes a change back before the next one runs, so a change
   // that failed to save is never written later.
@@ -75,6 +91,7 @@ module.exports = function createPlugin(app) {
       // Keep the chain alive after a failed write, but don't swallow silently —
       // the failing caller logs its own error; this surfaces stale ones too.
       .catch((err) => app.debug(`Previous write failed: ${err.message}`))
+      .then(keepUnreadable)
       .then(() =>
         writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8'),
       )
@@ -86,16 +103,8 @@ module.exports = function createPlugin(app) {
     return writePromise;
   }
 
-  // The next save would overwrite a file that can't be read. Move it aside first
-  // (saves queue behind this) so its hours can still be recovered by hand.
-  function setAsideEnginesFile() {
-    writePromise = writePromise
-      .catch(() => {})
-      .then(() => rename(enginesFile, `${enginesFile}.corrupt-${Date.now()}`))
-      .catch((err) => app.debug(`Could not keep file: ${err.message}`));
-  }
-
   function scheduleDebouncedWrite() {
+    if (!started) return; // stopped: `engines` is empty now
     writeDirty = true;
     if (!writeTimer) {
       writeTimer = setTimeout(() => {
@@ -154,8 +163,9 @@ module.exports = function createPlugin(app) {
   function isPublisher(engine) {
     const id = engine.path.split('.')[1];
     const same = engines.paths.filter((item) => item.path.split('.')[1] === id);
-    const leaf = monitorPath.split('.').pop();
-    const monitored = same.find((item) => item.path.split('.').pop() === leaf);
+    const monitored = same.find(
+      (item) => item.path === monitorPath.replace('*', id),
+    );
     return engine === (monitored || same[0]);
   }
 
@@ -294,7 +304,13 @@ module.exports = function createPlugin(app) {
       armReportTimer(engine.path);
     };
 
-    readFile(enginesFile, 'utf-8')
+    started = true;
+    // A restart must not read the file before the previous run has saved it.
+    stopping
+      .then(() => {
+        unreadable = false;
+        return readFile(enginesFile, 'utf-8');
+      })
       .then((content) => {
         try {
           const data = JSON.parse(content);
@@ -324,11 +340,11 @@ module.exports = function createPlugin(app) {
             };
           } else {
             app.debug('Invalid data structure in engines.json');
-            setAsideEnginesFile();
+            unreadable = true;
           }
         } catch (parseError) {
           app.debug(`Error parsing engines.json: ${parseError.message}`);
-          setAsideEnginesFile();
+          unreadable = true;
           return;
         }
         const numberEngines = engines.paths.length;
@@ -344,6 +360,7 @@ module.exports = function createPlugin(app) {
           app.debug('No engines file found, starting fresh');
         } else {
           app.debug(`Error reading engines file: ${error.message}`);
+          unreadable = true;
         }
       });
 
@@ -472,12 +489,31 @@ module.exports = function createPlugin(app) {
       };
     }
 
+    // The server restricts these routes itself. This also applies the owner's
+    // access rules for the propulsion path, where the server offers the check.
+    function mayWrite(req) {
+      return (
+        !app.securityStrategy ||
+        typeof app.securityStrategy.shouldAllowPut !== 'function' ||
+        app.securityStrategy.shouldAllowPut(
+          req,
+          'vessels.self',
+          { type: 'plugin', id: plugin.id },
+          'propulsion',
+        )
+      );
+    }
+
     // For routes that change an engine. Each waits until the one before it is
     // saved or taken back, so two people can't undo each other's changes.
     // `handler` returns a promise for that, or nothing if it changed nothing.
     function changeEngine(handler) {
       const handle = withEngine(handler);
       return (req, res) => {
+        if (!mayWrite(req)) {
+          res.status(403).json({ message: 'Permission denied' });
+          return;
+        }
         lastChange = lastChange
           .then(() => handle(req, res))
           .catch((err) => app.debug(`Change failed: ${err.message}`));
@@ -554,8 +590,13 @@ module.exports = function createPlugin(app) {
           return undefined;
         }
         const previous = engine.runTimeTrip;
+        const next = runTime === undefined ? previous + add : runTime;
+        if (!isDuration(next)) {
+          res.status(400).json({ message: 'The trip would be too long' });
+          return undefined;
+        }
         const undo = applyChanges(engine, {
-          runTimeTrip: runTime === undefined ? previous + add : runTime,
+          runTimeTrip: next,
         });
         return saveAndSend(res, undo, () => {
           reportData(engine, { stampNow: true });
@@ -600,8 +641,11 @@ module.exports = function createPlugin(app) {
         const list = engines;
         const index = list.paths.indexOf(engine);
         list.paths = list.paths.filter((item) => item !== engine);
+        const others = list.paths.map((item) => [item, item.path]);
         const undo = () => {
-          // If it reported again meanwhile it was counting from zero: add that.
+          // Another entry may have taken over this path meanwhile: move it back.
+          others.forEach(([item, path]) => Object.assign(item, { path }));
+          // If the engine reported as new it was counting from zero: add that.
           const again = list.paths.find((item) => item.path === engine.path);
           if (again) {
             list.paths = list.paths.filter((item) => item !== again);
@@ -619,6 +663,11 @@ module.exports = function createPlugin(app) {
           if (!engines.paths.some((item) => item.path === engine.path)) {
             clearReportTimer(engine.path);
           }
+          // Another entry with the same id may be the one to publish now.
+          const id = engine.path.split('.')[1];
+          engines.paths
+            .filter((item) => item.path.split('.')[1] === id)
+            .forEach((item) => reportData(item, { stampNow: true }));
           return { removed: engine.path };
         });
       }),
@@ -629,19 +678,7 @@ module.exports = function createPlugin(app) {
       res.json(engines);
     });
     router.put('/hours', (req, res) => {
-      // Gate writes through the server's security strategy when one is present.
-      // On an unsecured server (or in tests) securityStrategy is absent and the
-      // request is allowed, matching SignalK's default behaviour.
-      if (
-        app.securityStrategy &&
-        typeof app.securityStrategy.shouldAllowPut === 'function' &&
-        !app.securityStrategy.shouldAllowPut(
-          req,
-          'vessels.self',
-          { type: 'plugin', id: plugin.id },
-          'propulsion',
-        )
-      ) {
+      if (!mayWrite(req)) {
         res.status(403).send('Permission denied');
         return;
       }
@@ -706,11 +743,14 @@ module.exports = function createPlugin(app) {
     unsubscribes = [];
     clearAllReportTimers();
     reportData = () => {};
-    const flushed = flushWrite();
+    started = false;
+    const data = engines;
+    // A change being saved may fail and be taken back. Then try once more.
+    const flushed = flushWrite().catch(() => writeToPersistentStore(data));
     engines = { paths: [] };
     lastSeen.clear();
     metaPublished.clear();
-    writePromise = flushed.catch(() => {});
+    stopping = flushed.catch(() => {});
     return flushed;
   };
 

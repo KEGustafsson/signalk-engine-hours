@@ -292,7 +292,13 @@ async function resetTrip(engine) {
     // Added on top of anything counted since the reset.
     showToast(`${label} trip reset`, () => addToTrip(engine.path, previous));
   } catch (error) {
-    showToast(`Trip not reset. ${error.message}.`);
+    // Without an answer it may have been reset, and undo is gone. Say what the
+    // trip was, so it can be put back by hand.
+    showToast(
+      error.kind === 'offline'
+        ? `No answer from the server. The trip was ${duration(engine.runTimeTrip)}.`
+        : `Trip not reset. ${error.message}.`,
+    );
     button.disabled = false;
   }
   resetting.delete(engine.path);

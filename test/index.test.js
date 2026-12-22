@@ -1381,6 +1381,21 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal(engine.lastRun, ts(120));
       });
 
+      it('keeps the hours when the plugin stops meanwhile', async function () {
+        const reset = call('PUT /engines/:path/trip', {
+          path: MAIN,
+          body: { runTime: 0 },
+        });
+        await settle();
+        const stopped = plugin.stop();
+        fail();
+        assert.equal((await reset).status, 500);
+        await stopped;
+        assert.deepEqual(await stored(), [60, 60]);
+        clock.tick(60000); // nothing may be saved after stopping
+        assert.deepEqual(await stored(), [60, 60]);
+      });
+
       it('makes the next change wait, so undoing cannot distort it', async function () {
         const reset = call('PUT /engines/:path/trip', {
           path: MAIN,
@@ -1396,6 +1411,32 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal((await edit).body.engine.runTimeTrip, 500);
         assert.deepEqual(await stored(), [60, 500]);
       });
+    });
+
+    it('refuses a trip too long to store', async function () {
+      run(MAIN, 60);
+      const trip = (body) =>
+        call('PUT /engines/:path/trip', { path: MAIN, body });
+      await trip({ runTime: 1e308 });
+      assert.equal((await trip({ add: 1e308 })).status, 400);
+      assert.equal((await listed())[0].runTimeTrip, 1e308);
+    });
+
+    it('applies the server access rules to every change', async function () {
+      run(MAIN, 60);
+      app.securityStrategy = { shouldAllowPut: sinon.stub().returns(false) };
+      const results = await Promise.all([
+        call('PUT /engines/:path/trip', { path: MAIN, body: { runTime: 0 } }),
+        call('PATCH /engines/:path', { path: MAIN, body: { name: 'A' } }),
+        call('DELETE /engines/:path', { path: MAIN }),
+      ]);
+      assert.deepEqual(
+        results.map(({ status }) => status),
+        [403, 403, 403],
+      );
+      const [engine] = await listed();
+      assert.equal(engine.runTimeTrip, 60);
+      assert.equal(engine.name, null);
     });
 
     it('changes only the fields sent, keeping hours accrued meanwhile', async function () {
@@ -1535,6 +1576,51 @@ describe('signalk-engine-hours plugin', function () {
       assert.deepEqual(totals, [7]);
     });
 
+    it('publishes the remaining entry when the monitored one is removed', async function () {
+      await startWithStored([
+        { path: 'propulsion.main.extra.state', runTime: 1, runTimeTrip: 1 },
+        { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
+        { path: 'propulsion.main.state', runTime: 7, runTimeTrip: 5 },
+      ]);
+      const total = () =>
+        app.handleMessage.lastCall.args[1].updates[0].values[0].value;
+      const routes = {};
+      plugin.registerWithRouter(fakeRouter(routes));
+      await new Promise((resolve) => {
+        routes['DELETE /engines/:path'](
+          { params: { path: 'propulsion.main.state' } },
+          { json: resolve },
+        );
+      });
+      assert.equal(total(), 1);
+    });
+
+    it('keeps both entries when removing one fails', async function () {
+      const paths = [
+        { path: 'propulsion.main.state', runTime: 7, runTimeTrip: 5 },
+        { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
+      ];
+      await startWithStored(paths);
+      await fs.rm(tmpDir, { recursive: true });
+      const routes = {};
+      plugin.registerWithRouter(fakeRouter(routes));
+      const removed = new Promise((resolve) => {
+        const res = { status: () => res, json: resolve };
+        routes['DELETE /engines/:path'](
+          { params: { path: 'propulsion.main.state' } },
+          res,
+        );
+      });
+      await Promise.resolve();
+      deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
+      await removed;
+      assert.deepEqual(
+        hours(),
+        paths.map((p) => [p.path, p.runTime]),
+      );
+      await fs.mkdir(tmpDir);
+    });
+
     it('prefers an engine already stored under the new path', async function () {
       await startWithStored([
         { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
@@ -1569,6 +1655,28 @@ describe('signalk-engine-hours plugin', function () {
       await fs.mkdir(tmpDir);
       /* eslint-enable no-await-in-loop */
     }
+  });
+
+  it('does not save over an unreadable file it could not keep', async function () {
+    const file = path.join(tmpDir, 'engines.json');
+    // A folder in its place can't be read as a file or replaced by one.
+    await fs.mkdir(file);
+    await fs.writeFile(path.join(file, 'hours'), '42');
+    const move = sinon.stub(fs, 'rename').rejects(new Error('denied'));
+    delete require.cache[require.resolve('../index')];
+    // eslint-disable-next-line global-require
+    plugin = require('../index')(app);
+    plugin.start(defaultOptions);
+    await new Promise((r) => setTimeout(r, 100));
+    deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
+    const written = sinon.spy(fs, 'writeFile');
+    await assert.rejects(plugin.stop(), /denied/);
+    assert.equal(written.called, false);
+    assert.equal(move.alwaysCalledWith(file), true);
+    move.restore();
+    written.restore();
+    delete require.cache[require.resolve('../index')];
+    assert.equal(await fs.readFile(path.join(file, 'hours'), 'utf-8'), '42');
   });
 
   it('tells the admin UI what it is doing', async function () {
