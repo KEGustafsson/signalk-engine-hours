@@ -1346,6 +1346,22 @@ describe('signalk-engine-hours plugin', function () {
       }
     });
 
+    it('records running time per day and keeps it over a restart', async function () {
+      const history = async () =>
+        (await call('GET /engines/:path/history', { path: MAIN })).body;
+      run(MAIN, 60);
+      deltaCallback(makeDelta(MAIN, 0, ts(120)));
+      deltaCallback(makeDelta(MAIN, 0, ts(180)));
+      const { days } = await history();
+      assert.deepEqual(Object.values(days), [120]);
+      await plugin.stop();
+      plugin.start(defaultOptions);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual((await history()).days, days);
+      const [engine] = await listed();
+      assert.equal('days' in engine, false);
+    });
+
     describe('trip reset and undo', function () {
       const tripId = async () => (await listed())[0].tripId;
       const trip = async () => (await listed())[0].runTimeTrip;
@@ -1722,6 +1738,7 @@ describe('signalk-engine-hours plugin', function () {
         failSave();
         assert.equal((await edit).status, 500);
         const moved = {
+          [MAIN]: [], // left out above, but it has history
           [entry('a', 'state')]: [],
           [entry('b', 'state')]: [],
           [entry('a', 'revolutions')]: ['oil'],
@@ -1878,6 +1895,10 @@ describe('signalk-engine-hours plugin', function () {
             ['gen', 0, false],
           ],
         );
+        const history = await call('GET /engines/:path/history', {
+          path: port,
+        });
+        assert.deepEqual(Object.values(history.body.days), [20]);
       });
 
       describe('and the engine is being removed', function () {
@@ -1917,6 +1938,13 @@ describe('signalk-engine-hours plugin', function () {
             const [engine] = await listed();
             assert.equal(engine.runTime, runTime);
             assert.equal(engine.running, running);
+            const { body } = await call('GET /engines/:path/history', {
+              path: MAIN,
+            });
+            assert.deepEqual(
+              Object.values(body.days),
+              runTime ? [runTime] : [],
+            );
             write.resetBehavior();
             write.callThrough();
           });
@@ -2005,6 +2033,11 @@ describe('signalk-engine-hours plugin', function () {
             [other, 500, false],
           ],
         );
+        const { body } = await call('GET /engines/:path/history', {
+          path: MAIN,
+        });
+        // What it counted, whatever the bulk edit set the total to.
+        assert.deepEqual(Object.values(body.days), [160]);
       });
 
       it('ignores a failed PUT /hours, which waits its turn', async function () {
@@ -2652,6 +2685,12 @@ describe('signalk-engine-hours plugin', function () {
           const [{ services }] = (await listed()).filter(
             (e) => e.path === MAIN,
           );
+          const unused = 'propulsion.unused.revolutions';
+          await put([
+            { path: MAIN, runTime: 60, runTimeTrip: 0 },
+            { path: unused, runTime: 5, runTimeTrip: 0 },
+          ]);
+          assert.equal((await listed()).length, 3);
           await put([{ path: OTHER, runTime: 7200, runTimeTrip: 0 }]);
           await plugin.stop();
           await start({});
@@ -2660,6 +2699,8 @@ describe('signalk-engine-hours plugin', function () {
             [
               [OTHER, 7200, []],
               [MAIN, 60, services],
+              // It has run, so it has history.
+              ['propulsion.gen.revolutions', 60, []],
             ],
           );
         });
@@ -2840,6 +2881,32 @@ describe('signalk-engine-hours plugin', function () {
           assert.equal(to.services[0].remaining, 10 * 3600 - 60);
         });
 
+        it('take the service log and usage along', async function () {
+          run(MAIN, 60);
+          await addOil();
+          const doneId = await currentDoneId();
+          await finish(doneId);
+          await put([
+            { path: MAIN, runTime: 60, runTimeTrip: 0 },
+            { path: OTHER, runTime: 7200, runTimeTrip: 0 },
+          ]);
+          await restart();
+          const history = async (enginePath) =>
+            (await call('GET /engines/:path/history', { path: enginePath }))
+              .body;
+          const { log, days } = await history(OTHER);
+          assert.equal(log[0].text, 'Oil and filter');
+          assert.deepEqual(Object.values(days), [60]);
+          assert.deepEqual(await history(MAIN), { log: [], days: {} });
+          const undone = await call(`POST ${SERVICES}/:service/undo`, {
+            path: OTHER,
+            service: 'oil-and-filter',
+            body: { doneId },
+          });
+          assert.equal(undone.body.undone, true);
+          assert.deepEqual((await history(OTHER)).log, []);
+        });
+
         it('count toward the number of engines that can be sent', async function () {
           run(MAIN, 60);
           await addOil();
@@ -2867,6 +2934,62 @@ describe('signalk-engine-hours plugin', function () {
           await restart();
           assert.deepEqual(await publishing(), [OTHER]);
         });
+      });
+
+      it('logs finished service, undo and corrections', async function () {
+        const log = async () =>
+          (await call('GET /engines/:path/history', { path: MAIN })).body.log;
+        run(MAIN, 60);
+        await addOil();
+        assert.deepEqual(await log(), []);
+
+        const doneId = await currentDoneId();
+        await finish(doneId);
+        await finish(doneId);
+        assert.deepEqual(
+          (await log()).map(({ text, runTime }) => [text, runTime]),
+          [['Oil and filter', 60]],
+        );
+        await undoFinish(doneId);
+        assert.deepEqual(await log(), []);
+
+        await finish(await currentDoneId());
+        await call(`PUT ${SERVICES}/:service`, {
+          path: MAIN,
+          service: 'oil-and-filter',
+          body: {
+            name: 'Oil',
+            everyHours: 1,
+            done: { runTime: 30, date: '2026-01-05' },
+          },
+        });
+        assert.deepEqual(await log(), [
+          {
+            date: '2026-01-05',
+            runTime: 30,
+            text: 'Oil',
+            service: 'oil-and-filter',
+          },
+        ]);
+
+        await call('PATCH /engines/:path', {
+          path: MAIN,
+          body: { runTime: 7200 },
+        });
+        assert.equal((await log())[1].text, 'Total corrected from 0.0 h');
+        // Scripts that send the list back, unchanged and then with a new total.
+        const send = (runTime) =>
+          new Promise((resolve) => {
+            const res = { status: () => res, send: resolve };
+            const paths = [{ path: MAIN, runTime, runTimeTrip: 0 }];
+            routes['PUT /hours']({ body: { paths } }, res);
+          });
+        await send(7200);
+        await send(10800);
+        assert.deepEqual(
+          (await log()).slice(2).map(({ text, runTime }) => [text, runTime]),
+          [['Total corrected from 2.0 h', 10800]],
+        );
       });
 
       it('rejects invalid reminders', async function () {
@@ -2910,6 +3033,7 @@ describe('signalk-engine-hours plugin', function () {
       plugin.registerWithRouter(router);
       assert.deepEqual(declared, {
         'get /engines': 'readonly',
+        'get /engines/:path/history': 'readonly',
         'post /engines/:path/trip/reset': 'readwrite',
         'post /engines/:path/trip/undo': 'readwrite',
         'post /engines/:path/services/:service/done': 'readwrite',

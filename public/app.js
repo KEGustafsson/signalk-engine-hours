@@ -2,6 +2,7 @@ import {
   addService,
   getAccess,
   getEngines,
+  getHistory,
   markServiceDone,
   removeEngine,
   removeService,
@@ -24,6 +25,9 @@ import {
   parseHours,
   parseInterval,
   serviceWhen,
+  shortDate,
+  summarize,
+  toCsv,
 } from './format.js';
 
 const REFRESH_MS = 5000;
@@ -140,6 +144,7 @@ function createCard(path) {
         'undo',
         'reset',
         'last',
+        'history',
         'edit',
         'add',
         'none',
@@ -162,6 +167,7 @@ function createCard(path) {
       putBack(engine, engine.removedService, engine.removedService.removalId),
     );
   });
+  card.parts.history.addEventListener('click', () => openHistory(card.engine));
   card.parts.add.addEventListener('click', () =>
     openServiceEditor(card.engine),
   );
@@ -285,6 +291,7 @@ function renderCard(engine, label) {
 
   parts.unsent.hidden = engine.publishes;
   parts.reminders.hidden = !engine.publishes;
+  parts.history.hidden = !engine.publishes;
 
   const { lastTrip } = engine;
   parts.undo.hidden = !access.trip || !lastTrip;
@@ -294,6 +301,7 @@ function renderCard(engine, label) {
   parts.reset.hidden = !access.trip;
   updateButtons(card);
   parts.reset.setAttribute('aria-label', `Reset trip hours for ${label}`);
+  parts.history.setAttribute('aria-label', `History of ${label}`);
   parts.edit.hidden = !access.admin;
   parts.edit.setAttribute('aria-label', `Edit ${label}`);
   renderServices(card, engine, label);
@@ -515,6 +523,91 @@ function markDone(engine, service) {
   });
 }
 
+/* ---------- History ---------- */
+
+function textElement(tag, text) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  return element;
+}
+
+function listItem(...children) {
+  const item = document.createElement('li');
+  item.append(...children);
+  return item;
+}
+
+const shortHours = (seconds) => `${(seconds / 3600).toFixed(1)} h`;
+
+function monthRow(month, most) {
+  const bar = document.createElement('progress');
+  bar.max = most;
+  bar.value = month.seconds;
+  bar.setAttribute('aria-hidden', 'true');
+  return listItem(
+    textElement('span', month.label),
+    bar,
+    textElement('strong', shortHours(month.seconds)),
+  );
+}
+
+async function openHistory(engine) {
+  const label = labelOf(engine);
+  let history;
+  try {
+    history = await getHistory(engine.path);
+  } catch (error) {
+    showToast(`Can’t show history. ${error.message}.`);
+    return;
+  }
+  if ($('history').open) return; // tapped twice
+  const use = summarize(history.days, today);
+  $('history-title').textContent = `${label} history`;
+  $('history-empty').hidden = !!use.first;
+  $('history-use').hidden = !use.first;
+  $('history-30').textContent = shortHours(use.last30);
+  $('history-year').textContent = shortHours(use.thisYear);
+  const most = Math.max(...use.months.map((month) => month.seconds), 1);
+  $('history-months').replaceChildren(
+    ...use.months.map((month) => monthRow(month, most)),
+  );
+  if (use.first) {
+    $('history-since').textContent =
+      `Recorded since ${shortDate(use.first, today)}.`;
+  }
+
+  // Latest first, also within a day.
+  const log = [...history.log]
+    .reverse()
+    .sort((a, b) => Number(a.date < b.date) - Number(a.date > b.date));
+  $('history-no-log').hidden = log.length > 0;
+  $('history-log').replaceChildren(
+    ...log.map((entry) =>
+      listItem(
+        textElement('strong', entry.text),
+        textElement(
+          'span',
+          `${shortDate(entry.date, today)} at ${duration(entry.runTime)}`,
+        ),
+      ),
+    ),
+  );
+
+  $('history-save').hidden = !use.first && !log.length;
+  // The byte order mark makes Excel read names like "Öljy" correctly.
+  $('history-save').href = URL.createObjectURL(
+    new Blob(['\ufeff', toCsv(history)], { type: 'text/csv' }),
+  );
+  $('history-save').download = `${label} engine hours ${today}.csv`;
+  $('history').showModal();
+  $('history').scrollTop = 0;
+}
+
+$('history-close').addEventListener('click', () => $('history').close());
+$('history').addEventListener('close', () =>
+  URL.revokeObjectURL($('history-save').href),
+);
+
 /* ---------- Edit dialog ---------- */
 
 // What each dialog is open for. An answer that arrives after its dialog was
@@ -637,7 +730,7 @@ $('editor-remove').addEventListener('click', () => {
   $('editor').close();
   $('remover-title').textContent = `Remove ${label}?`;
   $('remover-text').textContent =
-    `This erases its ${duration(engine.runTime)} and service reminders for good. If the engine reports again, it comes back starting from zero.`;
+    `This erases its ${duration(engine.runTime)} and service history for good. If the engine reports again, it comes back starting from zero.`;
   // The other entry takes over when the way engines are detected is switched.
   if ([...cards.values()].some(isTwinOf(engine))) {
     $('remover-text').textContent +=

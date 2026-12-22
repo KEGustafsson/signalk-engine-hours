@@ -1,7 +1,7 @@
 {
   "name": "signalk-engine-hours",
   "version": "1.8.0",
-  "description": "Persistent engine hours logger. Log all engines, which report revolutions to SignalK",
+  "description": "Engine hours, service reminders and usage history for every engine that reports to Signal K",
   "main": "index.js",
   "engines": {
     "node": ">=18.0.0"
@@ -26,7 +26,9 @@
     "appIcon": "./icons/icon-72x72.png",
     "displayName": "SignalK Engine Hours",
     "screenshots": [
-      "./docs/screenshots/main.png"
+      "./docs/screenshots/main.png",
+      "./docs/screenshots/history.png",
+      "./docs/screenshots/night.png"
     ]
   },
   "signalk-plugin-enabled-by-default": false,

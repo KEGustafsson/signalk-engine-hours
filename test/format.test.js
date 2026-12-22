@@ -81,6 +81,85 @@ describe('web app formatting', function () {
     );
   });
 
+  it('uses the forecast date once the pace is known', function () {
+    const h40 = `${new Intl.NumberFormat().format(40)} h`;
+    const today = '2026-06-01';
+    const service = {
+      state: 'ok',
+      remaining: 40 * 3600,
+      dueOn: null,
+      expectedOn: '2026-07-14',
+    };
+    assert.equal(
+      format.serviceWhen(service, today),
+      `In ${h40}, around 14 Jul`,
+    );
+    const nextYear = { ...service, expectedOn: '2027-03-02' };
+    assert.equal(
+      format.serviceWhen(nextYear, today),
+      `In ${h40}, around 2 Mar 2027`,
+    );
+    const dateFirst = { ...nextYear, dueOn: '2026-09-01' };
+    assert.equal(
+      format.serviceWhen(dateFirst, today),
+      `In 3 months, ${h40} left`,
+    );
+  });
+
+  it('sums up usage', function () {
+    const use = format.summarize(
+      {
+        '2025-12-30': 100,
+        '2026-05-31': 40,
+        '2026-06-01': 10,
+        '2026-06-30': 5,
+      },
+      '2026-06-30',
+    );
+    assert.equal(use.first, '2025-12-30');
+    assert.equal(use.last30, 15);
+    assert.equal(use.thisYear, 55);
+    assert.deepEqual(
+      use.months.map((m) => [m.label, m.seconds]),
+      [
+        ['Jun 2026', 15],
+        ['May 2026', 40],
+        ['Apr 2026', 0],
+        ['Mar 2026', 0],
+        ['Feb 2026', 0],
+        ['Jan 2026', 0],
+        ['Dec 2025', 100],
+      ],
+    );
+    assert.equal(format.summarize({}, '2026-06-30').first, null);
+  });
+
+  it('exports history as a spreadsheet', function () {
+    const history = {
+      days: { '2026-06-02': 5400, '2026-06-01': 3600 },
+      log: [
+        { date: '2026-06-01', runTime: 7200, text: 'Oil, "filter"' },
+        { date: '2026-06-03', runTime: 7200, text: '=1+1' },
+      ],
+    };
+    const csv = format.toCsv(history, '.');
+    assert.deepEqual(csv.split('\r\n'), [
+      'Date,Event,Hours run,Engine total',
+      '2026-06-01,Running,1.00,',
+      '2026-06-01,"Oil, ""filter""",,2.00',
+      '2026-06-02,Running,1.50,',
+      "2026-06-03,'=1+1,,2.00",
+      '',
+    ]);
+    // As spreadsheets expect it in Finnish, German and many other languages.
+    assert.deepEqual(format.toCsv(history, ',').split('\r\n').slice(0, 4), [
+      'Date;Event;Hours run;Engine total',
+      '2026-06-01;Running;1,00;',
+      '2026-06-01;"Oil, ""filter""";;2,00',
+      '2026-06-02;Running;1,50;',
+    ]);
+  });
+
   it('puts the most urgent service first', function () {
     const order = [
       { id: 'a', state: 'ok', progress: 0.2 },

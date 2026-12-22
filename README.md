@@ -7,6 +7,8 @@ Keeps the running hours of every engine on your boat, in one place, for as long 
 - **Nothing to set up.** Turn the plugin on and start an engine. Every engine that reports revolutions to Signal K appears by itself.
 - **Reads like the meter on your engine panel.** Total hours, trip hours and whether the engine is running, updated live.
 - **Tells you when service is due.** By running hours, by date, or whichever comes first, on the page and as Signal K notifications.
+- **Plans ahead.** From how much you use each engine, it works out around which date the next service falls.
+- **Keeps the record.** Hours per month and every finished service, ready to save as a spreadsheet when you do the books or sell the boat.
 - **Made for the helm.** Large buttons, light and dark displays, and a red one that spares your night vision. _Auto_ follows the boat's `environment.mode` when it has one.
 - **Works offline.** The page loads everything from your own server.
 
@@ -20,6 +22,7 @@ Open **Engine Hours** from the server's Webapps page.
 | Match an existing hour meter | Tap **Edit engine** and type the total, as `1250.5`, `1250,5` or `1250:30`.                                    |
 | Get reminded of service      | Tap **Add reminder**, pick a job and check the interval against your manual.                                   |
 | Record a finished service    | Tap **Done** next to it. The next interval starts from now. **Undo done** stays for a day.                     |
+| See past use and service     | Tap **History**. **Save as spreadsheet** keeps a copy.                                                         |
 | Name an engine               | Tap **Edit engine** and type a name.                                                                           |
 | Remove an old engine         | Tap **Edit engine**, then **Remove engine**.                                                                   |
 
@@ -39,11 +42,14 @@ Hours are published in seconds as `propulsion.<engine>.runTime` and `propulsion.
 
 A service reminder is published as `notifications.propulsion.<engine>.service.<id>`: `normal`, `alert` for the last tenth of its interval and `warn` once it is due. It is `normal` again after it is done or removed.
 
+Hours are recorded per day in the server's time zone for five years, and the log keeps the latest 500 entries. The forecast uses the last 90 days and appears after two weeks of data.
+
 The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored path, for example `propulsion.port.revolutions`. Running times (`runTime`, `runTimeTrip`, `remaining`) are in seconds, `everyHours` is in hours and `everyMonths` in months. Dates like `2026-05-10` are calendar days, and a reminder falls due by the day in the server's time zone, which `GET /engines` gives as `today`.
 
 | Request                                               | Body                                                                                                             | Access |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------ |
 | `GET /engines`                                        |                                                                                                                  | read   |
+| `GET /engines/:path/history`                          |                                                                                                                  | read   |
 | `POST /engines/:path/trip/reset`                      | `{ "tripId": "…" }` from `GET /engines`                                                                          | write  |
 | `POST /engines/:path/trip/undo`                       | the same `tripId`, to take that reset back                                                                       | write  |
 | `PATCH /engines/:path?revision=…`                     | any of `name`, `runTime`, and `runTimeTrip` with its `tripId`                                                    | admin  |
@@ -56,6 +62,8 @@ The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored 
 | `POST /engines/:path/services/:id/restore?revision=…` | to put it back, for a day or until the engine is edited                                                          | admin  |
 | `GET /hours`, `PUT /hours`                            | the whole list, kept for older clients                                                                           | admin  |
 
+`GET /engines/:path/history` gives the usage and the log: `days` has the running seconds per date, and `log` lists finished service and corrected totals. In `GET /engines`, `expectedOn` is the day when a reminder's hours will probably be used up.
+
 `GET /engines` gives these ids. They keep a late request from changing something newer:
 
 - `tripId` changes when a trip is reset, restored or edited. Repeating a reset answers 200 and changes nothing. Undo works for a day, or until the next reset or trip edit, and answers `undone: false` when there is nothing to undo.
@@ -65,13 +73,13 @@ The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored 
 
 The ids protect against other people's changes, not against the engine itself. A new total or trip is a meter reading: `PATCH` sets the counter to it when it is saved, whatever was counted while it was being typed. Counters that aren't sent keep counting.
 
-An engine can be stored twice, by its revolutions and by its state, if the detection setting was changed. Only the entry for the current setting is sent to Signal K, and it has the reminders: they move along when another entry takes over. The other one has `publishes: false`, and the page says so.
+An engine can be stored twice, by its revolutions and by its state, if the detection setting was changed. Only the entry for the current setting is sent to Signal K, and it has the reminders and the history: they move along when another entry takes over. The other one has `publishes: false`, and the page says so.
 
-`PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. Engines with reminders stay, because the list doesn't show those: remove them with `DELETE`. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
+`PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. Engines with reminders or history stay, because the list doesn't show those: remove them with `DELETE`. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
 
 When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
 
-Before going back to 1.7.0 or older, keep a copy of `engines.json` from the plugin's data directory. Older versions drop names, reminders and undo information. They also don't move hours between `revolutions` and `state`, so keep the setting that the hours are stored under or rename the `path` in the file while the server is stopped.
+Before going back to an older version, keep a copy of `engines.json` from the plugin's data directory. 1.8.0 drops the history. 1.7.0 and older also drop names, reminders and undo information, and they don't move hours between `revolutions` and `state`, so keep the setting that the hours are stored under or rename the `path` in the file while the server is stopped.
 
 ## Versions
 

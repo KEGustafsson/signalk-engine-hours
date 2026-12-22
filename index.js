@@ -3,6 +3,17 @@ const { join } = require('path');
 const { version } = require('./package.json');
 const { dayOf } = require('./lib/dates');
 const {
+  addRunTime,
+  forecast,
+  joinDays,
+  joinLogs,
+  loadDays,
+  loadLog,
+  logCorrection,
+  logDone,
+  pace,
+} = require('./lib/history');
+const {
   MAX_SERVICES,
   cleanName,
   createId,
@@ -245,6 +256,8 @@ module.exports = function createPlugin(app) {
         removed: loadRemoved(p.removed),
         // Below zero after a correction to less than what was counted.
         startTotal: Number.isFinite(p.startTotal) ? p.startTotal : undefined,
+        days: loadDays(p.days),
+        log: loadLog(p.log),
       }));
     // Only after switching: an engine that was removed must stay removed. Files
     // from before 1.8 don't say what was monitored, so nothing is known to have
@@ -279,6 +292,10 @@ module.exports = function createPlugin(app) {
       // A stopped report says nothing about when the engine last ran.
       time: from.running || seconds > 0 ? from.time : engine.time,
     });
+    if (from.days === engine.days) return;
+    Object.entries(from.days).forEach(([day, counted]) => {
+      engine.days[day] = (engine.days[day] || 0) + counted;
+    });
   }
 
   // Puts the stored engines in `list`, adding what was counted since the start.
@@ -310,6 +327,8 @@ module.exports = function createPlugin(app) {
       running: false,
       time: new Date().toISOString(),
       services: [],
+      days: {},
+      log: [],
     };
   }
 
@@ -352,7 +371,8 @@ module.exports = function createPlugin(app) {
         if (!from || reports.get(engine) === from.reports) return;
         const seconds = engine.runTime - from.runTime;
         const back = newEngine(engine.path);
-        addCounted(back, engine, seconds, seconds);
+        addCounted(back, { ...engine, days: {} }, seconds, seconds);
+        addRunTime(back.days, engine.time, seconds);
         list.paths.push(back);
         if (engines === list) scheduleDebouncedWrite();
         else unsaved.add(list);
@@ -399,6 +419,8 @@ module.exports = function createPlugin(app) {
   }
 
   function describeEngine(engine) {
+    const now = Date.now();
+    const secondsPerDay = pace(engine.days, now);
     const removed = restorable(engine);
     return {
       path: engine.path,
@@ -422,9 +444,14 @@ module.exports = function createPlugin(app) {
         name: removed.name,
         removalId: engine.removed.removalId,
       },
-      services: engine.services.map((service) =>
-        describeService(service, engine.runTime, Date.now()),
-      ),
+      services: engine.services.map((item) => {
+        const service = describeService(item, engine.runTime, now);
+        return {
+          ...service,
+          // When the hours will run out at the engine's recent pace.
+          expectedOn: forecast(service.remaining, secondsPerDay, now),
+        };
+      }),
     };
   }
 
@@ -483,21 +510,30 @@ module.exports = function createPlugin(app) {
     }
   }
 
+  const hasRecords = (engine) =>
+    [engine.services, engine.log, Object.keys(engine.days)].some(
+      (records) => records.length > 0,
+    ) || restorable(engine) !== null;
+
   // An engine can be stored twice, by its revolutions and by its state. Its
-  // reminders belong to the entry that is sent to Signal K. This moves them there
-  // after another entry has taken over, and returns whether it moved any. They
-  // are saved together with the hours, so they can't be half moved. Until
+  // reminders and history belong to the entry that is sent to Signal K. This moves
+  // them there after another entry has taken over, and returns whether it moved
+  // any. They are saved together with the hours, so they can't be half moved. Until
   // an entry has taken over, `startTotal` is its total before it counted anything.
   function settleReminders() {
     let moved = false;
     engines.paths.forEach((from) => {
-      const removed = restorable(from);
-      if (isPublisher(from) || !(from.services.length || removed)) return;
+      if (isPublisher(from) || !hasRecords(from)) return;
       const id = from.path.split('.')[1];
       const to = engines.paths.find(
         (item) => item.path.split('.')[1] === id && isPublisher(item),
       );
-      if (to.services.length) return;
+      to.log = joinLogs(from.log, to.log);
+      to.days = joinDays(from.days, to.days);
+      Object.assign(from, { log: [], days: {} });
+      moved = true;
+      const removed = restorable(from);
+      if (to.services.length || !(from.services.length || removed)) return;
       // The hours left stay the same, less what it has run since it took over.
       const { startTotal = to.runTime } = to;
       const move = (services) =>
@@ -514,7 +550,6 @@ module.exports = function createPlugin(app) {
         },
       });
       Object.assign(from, { services: [], revision: newId(), removed: null });
-      moved = true;
     });
     engines.paths
       .filter(isPublisher)
@@ -808,6 +843,7 @@ module.exports = function createPlugin(app) {
               }
               engine.runTime += elapsedSeconds;
               engine.runTimeTrip += elapsedSeconds;
+              addRunTime(engine.days, deltaTime, elapsedSeconds);
               app.debug('increment engine hours', {
                 elapsedSeconds,
               });
@@ -978,6 +1014,11 @@ module.exports = function createPlugin(app) {
     };
     access('readonly').get('/engines', whenLoaded(listEngines));
 
+    const showHistory = withEngine((engine, req, res) => {
+      res.json({ days: engine.days, log: engine.log });
+    });
+    access('readonly').get('/engines/:path/history', whenLoaded(showHistory));
+
     // The everyday actions, which only need write access: end a trip or a service
     // interval, or take that back. Requests name what they end by its id, so one
     // that is late or repeated never touches what came after. `find` returns
@@ -1099,6 +1140,12 @@ module.exports = function createPlugin(app) {
             engine.services,
             body.runTime - engine.runTime,
           );
+          changes.log = logCorrection(
+            engine.log,
+            engine.runTime,
+            body.runTime,
+            Date.now(),
+          );
         }
         if (has('runTime')) changes.runTime = body.runTime;
         if (has('runTimeTrip')) {
@@ -1192,13 +1239,14 @@ module.exports = function createPlugin(app) {
           res.status(409).json({ message: 'It has changed meanwhile' });
           return undefined;
         }
-        return saveEngine(res, engine, {
-          revision: newId(),
-          services: replaceService(engine, service, {
-            ...definition,
-            ...(done ? newInterval(done) : {}),
-          }),
+        const services = replaceService(engine, service, {
+          ...definition,
+          ...(done ? newInterval(done) : {}),
         });
+        const log = done
+          ? logDone(engine.log, { ...service, ...definition }, done, 'correct')
+          : engine.log;
+        return saveEngine(res, engine, { services, log, revision: newId() });
       }),
     );
 
@@ -1244,30 +1292,36 @@ module.exports = function createPlugin(app) {
         );
         if (!service) return null;
         const { doneId, doneRunTime, doneOn, lastDone } = service;
-        const set = (interval) => ({
+        const change = (interval, log = engine.log) => ({
           services: replaceService(engine, service, interval),
+          log,
         });
         return {
           current: doneId,
           last: lastDone,
-          end: () =>
-            set(
-              newInterval(parseDone({}, engine, Date.now()), {
+          end: () => {
+            const done = parseDone({}, engine, Date.now());
+            return change(
+              newInterval(done, {
                 id: doneId,
                 doneRunTime,
                 doneOn,
                 endedAt: new Date().toISOString(),
               }),
-            ),
-          takeBack: () =>
-            isRecent(lastDone.endedAt)
-              ? set(
-                  newInterval({
-                    doneRunTime: lastDone.doneRunTime,
-                    doneOn: lastDone.doneOn,
-                  }),
-                )
-              : null,
+              logDone(engine.log, service, done, 'add'),
+            );
+          },
+          takeBack: () => {
+            if (!isRecent(lastDone.endedAt)) return null;
+            const done = {
+              doneRunTime: lastDone.doneRunTime,
+              doneOn: lastDone.doneOn,
+            };
+            return change(
+              newInterval(done),
+              logDone(engine.log, service, done, 'undo'),
+            );
+          },
         };
       },
     );
@@ -1312,12 +1366,11 @@ module.exports = function createPlugin(app) {
         inTurn(res, () => {
           const run = engines;
           const before = [...run.paths];
-          // The list doesn't show reminders, so leaving an engine out of it can't
-          // mean to remove them.
+          // The list doesn't show reminders and history, so leaving an engine out of
+          // it can't mean to remove them.
           const kept = before.filter(
             (item) =>
-              item.services.length > 0 &&
-              !paths.some((p) => p.path === item.path),
+              hasRecords(item) && !paths.some((p) => p.path === item.path),
           );
           if (paths.length + kept.length > MAX_ENGINES) {
             res.status(400).send('Too many engines');
@@ -1342,6 +1395,12 @@ module.exports = function createPlugin(app) {
                   engine.services,
                   runTime - engine.runTime,
                 ),
+                log: logCorrection(
+                  engine.log,
+                  engine.runTime,
+                  runTime,
+                  Date.now(),
+                ),
                 ...('name' in p ? { name: cleanName(p.name) } : {}),
               });
             } else {
@@ -1356,6 +1415,7 @@ module.exports = function createPlugin(app) {
                   ? p.time
                   : new Date().toISOString(),
                 services: [],
+                log: [],
               });
             }
           });
@@ -1366,7 +1426,7 @@ module.exports = function createPlugin(app) {
             const list = { paths: seen };
             mergeStored(
               list,
-              added.map((item) => ({ ...item })),
+              added.map((item) => ({ ...item, days: {} })),
             );
             const all = [
               ...before.filter(

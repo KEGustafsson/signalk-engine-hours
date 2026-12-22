@@ -62,7 +62,7 @@
         </div>
         <p class="unsent" data-unsent>
           Kept from another detection setting. Its hours aren’t sent to Signal
-          K, and the reminders are on the engine’s other entry.
+          K. The reminders and history are on the engine’s other entry.
         </p>
         <section class="services" data-reminders>
           <header>
@@ -77,6 +77,9 @@
         </section>
         <footer>
           <p data-last></p>
+          <button type="button" class="button quiet" data-history>
+            History
+          </button>
           <button type="button" class="button quiet" data-edit>
             Edit engine
           </button>
@@ -98,6 +101,39 @@
         <button type="button" class="undo" data-service-undo>Undo done</button>
       </li>
     </template>
+
+    <dialog id="history" aria-labelledby="history-title">
+      <h2 id="history-title" tabindex="-1" autofocus></h2>
+      <p id="history-empty" class="help">
+        Nothing recorded yet. Each day the engine runs is added here.
+      </p>
+      <div id="history-use">
+        <dl class="figures">
+          <div>
+            <dt>Last 30 days</dt>
+            <dd id="history-30"></dd>
+          </div>
+          <div>
+            <dt>This year</dt>
+            <dd id="history-year"></dd>
+          </div>
+        </dl>
+        <h3>Hours by month</h3>
+        <ul id="history-months" class="months"></ul>
+        <p id="history-since" class="help"></p>
+      </div>
+      <h3>Service log</h3>
+      <p id="history-no-log" class="help">
+        Service you mark as done is kept here.
+      </p>
+      <ol id="history-log" class="log"></ol>
+      <div class="actions">
+        <a id="history-save" class="button">Save as spreadsheet</a>
+        <button id="history-close" type="button" class="button primary">
+          Close
+        </button>
+      </div>
+    </dialog>
 
     <dialog id="service-editor" aria-labelledby="service-editor-title">
       <form method="dialog" novalidate>

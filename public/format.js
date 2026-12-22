@@ -104,7 +104,18 @@ function hourSpan(seconds) {
   return `${new Intl.NumberFormat().format(shown)} h`;
 }
 
-// "In 40 h or 3 months", "Due now", "Overdue by 12 h". `today` is the boat's day.
+// "14 Mar", or "14 Mar 2028" when it isn't this year.
+export function shortDate(day, today) {
+  const thisYear = day.slice(0, 4) === today.slice(0, 4);
+  return new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    ...(thisYear ? {} : { year: 'numeric' }),
+  }).format(new Date(`${day}T12:00:00`));
+}
+
+// "In 40 h, around 14 Mar", "In 40 h or 3 months", "Overdue by 12 h". `today` is
+// the boat's day.
 export function serviceWhen(service, today) {
   const left = service.remaining;
   const daysLeft = service.dueOn
@@ -116,9 +127,16 @@ export function serviceWhen(service, today) {
     if (daysLeft !== null && daysLeft < 0) over.push(calendarSpan(-daysLeft));
     return over.length ? `Overdue by ${over.join(' and ')}` : 'Due now';
   }
+  const timeLeft = daysLeft === null ? null : calendarSpan(daysLeft);
+  if (service.expectedOn) {
+    // The engine's recent pace turns the hours left into a date.
+    return timeLeft && service.dueOn < service.expectedOn
+      ? `In ${timeLeft}, ${hourSpan(left)} left`
+      : `In ${hourSpan(left)}, around ${shortDate(service.expectedOn, today)}`;
+  }
   const spans = [];
   if (left !== null) spans.push(hourSpan(left));
-  if (daysLeft !== null) spans.push(calendarSpan(daysLeft));
+  if (timeLeft) spans.push(timeLeft);
   return `In ${spans.join(' or ')}`;
 }
 
@@ -133,4 +151,69 @@ export function parseInterval(text) {
   const value = String(text).trim().replace(',', '.');
   if (!value) return null;
   return /^\d+(\.\d+)?$/.test(value) && Number(value) > 0 ? Number(value) : NaN;
+}
+
+const sum = (values) => values.reduce((total, value) => total + value, 0);
+
+// What the history view shows, from running seconds per day.
+export function summarize(days, today) {
+  const entries = Object.entries(days).sort(([a], [b]) => (a < b ? -1 : 1));
+  const total = (matches) =>
+    sum(entries.filter(([day]) => matches(day)).map(([, seconds]) => seconds));
+  const label = new Intl.DateTimeFormat('en-GB', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+  const isoDay = (date) => date.toISOString().slice(0, 10);
+  const [year, thisMonth] = today.split('-').map(Number);
+  const months = [];
+  for (let i = 0; i < 12; i += 1) {
+    const month = new Date(Date.UTC(year, thisMonth - 1 - i, 1));
+    const key = isoDay(month).slice(0, 7);
+    months.push({
+      label: label.format(month),
+      seconds: total((day) => day.startsWith(key)),
+    });
+  }
+  // Leave out the months before anything was recorded.
+  const oldest = months.reduce((last, m, i) => (m.seconds > 0 ? i : last), 0);
+  const monthAgo = isoDay(new Date(Date.parse(today) - 29 * 86400000));
+  return {
+    first: entries.length ? entries[0][0] : null,
+    last30: total((day) => day >= monthAgo),
+    thisYear: total((day) => day.startsWith(`${year}-`)),
+    months: months.slice(0, oldest + 1),
+  };
+}
+
+// One row per running day and per log entry, oldest first. Where decimals are
+// written with a comma, spreadsheets expect semicolons between the columns.
+export function toCsv({ days, log }, decimal = (1.5).toLocaleString()[1]) {
+  const comma = decimal === ',';
+  const separator = comma ? ';' : ',';
+  const hours = (seconds) => {
+    const text = (seconds / HOUR).toFixed(2);
+    return comma ? text.replace('.', ',') : text;
+  };
+  const cell = (value) => {
+    let text = String(value);
+    // Keep spreadsheets from running a name like "=1+1" as a formula.
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+    return /["\r\n]/.test(text) || text.includes(separator)
+      ? `"${text.replace(/"/g, '""')}"`
+      : text;
+  };
+  const rows = [
+    ...Object.entries(days).map(([day, seconds]) => [
+      day,
+      'Running',
+      hours(seconds),
+      '',
+    ]),
+    ...log.map((entry) => [entry.date, entry.text, '', hours(entry.runTime)]),
+  ].sort(([a], [b]) => (a < b ? -1 : Number(a > b)));
+  return [['Date', 'Event', 'Hours run', 'Engine total'], ...rows]
+    .map((row) => `${row.map(cell).join(separator)}\r\n`)
+    .join('');
 }

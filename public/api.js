@@ -65,6 +65,7 @@ async function request(url, method = 'GET', body = undefined) {
 const engineUrl = (path) => `${BASE}/engines/${encodeURIComponent(path)}`;
 
 export const getEngines = () => request(`${BASE}/engines`);
+export const getHistory = (path) => request(`${engineUrl(path)}/history`);
 // Ending a trip or service interval names it by id, and so does undoing that.
 // It works even if the first answer got lost.
 export const resetTripHours = (path, tripId) =>

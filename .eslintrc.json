@@ -21,13 +21,7 @@
             "variables": false
           }
         ],
-        "no-restricted-syntax": "off",
-        "no-param-reassign": [
-          "error",
-          {
-            "props": false
-          }
-        ]
+        "no-restricted-syntax": "off"
       }
     },
     {
@@ -44,17 +38,19 @@
         "max-len": "off",
         "prefer-destructuring": "off",
         "no-promise-executor-return": "off",
-        "no-param-reassign": [
-          "error",
-          {
-            "props": false
-          }
-        ],
         "import/extensions": "off"
       },
       "parserOptions": {
         "ecmaVersion": 2022
       }
     }
-  ]
+  ],
+  "rules": {
+    "no-param-reassign": [
+      "error",
+      {
+        "props": false
+      }
+    ]
+  }
 }

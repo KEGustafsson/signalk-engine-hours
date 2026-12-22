@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- feat: history with hours per month, a service log and spreadsheet export
+- feat: service reminders forecast a date from how much the engine is used
+
 ## 1.8.0
 
 - feat: new web app. A live dashboard with an hour meter per engine, one-tap
