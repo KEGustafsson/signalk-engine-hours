@@ -39,7 +39,7 @@ module.exports = function createPlugin(app) {
   // engines.json exists but couldn't be read, so it may still hold real hours.
   let unreadable = false;
   let started = false;
-  let stopping = Promise.resolve(); // settles when the previous run has saved
+  let stopped = Promise.resolve(); // the previous run's last save
   let loaded = Promise.resolve(); // settles when the stored engines are in
   let writeTimer = null;
   const metaPublished = new Set();
@@ -77,6 +77,13 @@ module.exports = function createPlugin(app) {
     unreadable = false;
   }
 
+  async function save(data) {
+    await keepUnreadable();
+    const tmpFile = `${enginesFile}.tmp`;
+    await writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8');
+    await rename(tmpFile, enginesFile);
+  }
+
   // Saves queue up and run one at a time. Each writes the hours as they are when
   // it runs, and `undo` takes a change back before the next one runs, so a change
   // that failed to save is never written later.
@@ -87,16 +94,11 @@ module.exports = function createPlugin(app) {
       writeTimer = null;
     }
     writeDirty = false;
-    const tmpFile = `${enginesFile}.tmp`;
     writePromise = writePromise
       // Keep the chain alive after a failed write, but don't swallow silently —
       // the failing caller logs its own error; this surfaces stale ones too.
       .catch((err) => app.debug(`Previous write failed: ${err.message}`))
-      .then(keepUnreadable)
-      .then(() =>
-        writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8'),
-      )
-      .then(() => rename(tmpFile, enginesFile))
+      .then(() => save(data))
       .catch((err) => {
         undo();
         throw err;
@@ -201,7 +203,8 @@ module.exports = function createPlugin(app) {
       runTime: engine.runTime + seconds,
       runTimeTrip: engine.runTimeTrip + tripSeconds,
       running: from.running,
-      time: from.time,
+      // A stopped report says nothing about when the engine last ran.
+      time: from.running || seconds > 0 ? from.time : engine.time,
     });
   }
 
@@ -373,7 +376,8 @@ module.exports = function createPlugin(app) {
     // This run's engines. After a stop, `engines` is a different object.
     const list = engines;
     // A restart must not read the file before the previous run has saved it.
-    loaded = stopping
+    loaded = stopped
+      .catch(() => {})
       .then(() => {
         unreadable = false;
         return readFile(enginesFile, 'utf-8');
@@ -550,15 +554,24 @@ module.exports = function createPlugin(app) {
           const engine = before.find((old) => old.path === item.path);
           if (engine === item) return;
           // An engine that reported as new counted from zero.
-          const { runTime, runTimeTrip } = start.get(item) || {
-            runTime: 0,
-            runTimeTrip: 0,
-          };
-          const counted = item.runTime - runTime;
-          if (engine && (counted > 0 || !start.has(item))) {
-            addCounted(engine, item, counted, item.runTimeTrip - runTimeTrip);
-          } else if (!engine && !start.has(item)) {
-            list.paths.push(item);
+          const known = start.get(item);
+          const from = known || { runTime: 0, runTimeTrip: 0 };
+          const seconds = item.runTime - from.runTime;
+          const tripSeconds = item.runTimeTrip - from.runTimeTrip;
+          const reported =
+            !known ||
+            seconds > 0 ||
+            item.running !== known.running ||
+            item.time !== known.time;
+          if (!reported) return;
+          if (engine) {
+            addCounted(engine, item, seconds, tripSeconds);
+          } else {
+            list.paths.push({
+              ...item,
+              runTime: seconds,
+              runTimeTrip: tripSeconds,
+            });
           }
         });
         list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
@@ -578,9 +591,17 @@ module.exports = function createPlugin(app) {
 
     // Changes wait until the one before is saved or taken back, so two people
     // can't undo each other's changes. `run` returns a promise for that.
-    function inTurn(run) {
+    function inTurn(res, run) {
+      const list = engines;
       lastChange = lastChange
-        .then(run)
+        .then(() => {
+          // The plugin stopped, or stopped and started again, while waiting.
+          if (!started || engines !== list) {
+            res.status(503).json({ message: 'Plugin is stopped' });
+            return undefined;
+          }
+          return run();
+        })
         .catch((err) => app.debug(`Change failed: ${err.message}`));
     }
 
@@ -593,7 +614,7 @@ module.exports = function createPlugin(app) {
           res.status(403).json({ message: 'Permission denied' });
           return;
         }
-        inTurn(() => handle(req, res));
+        inTurn(res, () => handle(req, res));
       };
     }
 
@@ -650,36 +671,36 @@ module.exports = function createPlugin(app) {
       });
     });
 
-    // Sets the trip counter to `runTime`, or adds `add` to it (used to undo a
-    // reset without losing time counted since). Everyday action, so it only
-    // needs write access.
+    function saveTrip(engine, runTimeTrip, res) {
+      if (!isDuration(runTimeTrip)) {
+        res.status(400).json({ message: 'Send seconds >= 0' });
+        return undefined;
+      }
+      const previous = engine.runTimeTrip;
+      return saveAndSend(res, applyChanges(engine, { runTimeTrip }), () => {
+        reportData(engine, { stampNow: true });
+        return { previous, engine: describeEngine(engine) };
+      });
+    }
+
+    // Sets the trip counter. Everyday action, so it only needs write access.
     access('readwrite').put(
       '/engines/:path/trip',
+      changeEngine((engine, req, res) =>
+        saveTrip(engine, req.body && req.body.runTime, res),
+      ),
+    );
+
+    // Adds to the trip counter: undoes a reset, keeping time counted since.
+    access('readwrite').post(
+      '/engines/:path/trip',
       changeEngine((engine, req, res) => {
-        const { runTime, add } = req.body || {};
-        const value = runTime === undefined ? add : runTime;
-        if (
-          !isDuration(value) ||
-          (runTime !== undefined && add !== undefined)
-        ) {
-          res
-            .status(400)
-            .json({ message: 'Send either runTime or add, in seconds >= 0' });
-          return undefined;
-        }
-        const previous = engine.runTimeTrip;
-        const next = runTime === undefined ? previous + add : runTime;
-        if (!isDuration(next)) {
-          res.status(400).json({ message: 'The trip would be too long' });
-          return undefined;
-        }
-        const undo = applyChanges(engine, {
-          runTimeTrip: next,
-        });
-        return saveAndSend(res, undo, () => {
-          reportData(engine, { stampNow: true });
-          return { previous, engine: describeEngine(engine) };
-        });
+        const add = req.body && req.body.add;
+        return saveTrip(
+          engine,
+          isDuration(add) ? engine.runTimeTrip + add : undefined,
+          res,
+        );
       }),
     );
 
@@ -752,11 +773,7 @@ module.exports = function createPlugin(app) {
         ) &&
         new Set(paths.map((p) => p.path)).size === paths.length
       ) {
-        inTurn(() => {
-          if (!started) {
-            res.status(503).send('Plugin is stopped');
-            return undefined;
-          }
+        inTurn(res, () => {
           const names = new Map(engines.paths.map((p) => [p.path, p.name]));
           const undo = replaceEngines(
             paths.map((p) => ({
@@ -791,20 +808,20 @@ module.exports = function createPlugin(app) {
   };
 
   plugin.stop = function stop() {
-    if (!started) return stopping; // stopped already, maybe still saving
+    if (!started) return stopped; // maybe still saving
     unsubscribes.forEach((f) => f());
     unsubscribes = [];
     clearAllReportTimers();
     reportData = () => {};
     started = false;
     const data = engines;
-    // A change being saved may fail and be taken back. Then try once more.
-    const flushed = flushWrite().catch(() => writeToPersistentStore(data));
+    // A change being saved may fail and be taken back. Then try once more. Not
+    // through the queue: a new run may have started, and it waits for this.
+    stopped = flushWrite().catch(() => save(data));
     engines = { paths: [] };
     lastSeen.clear();
     metaPublished.clear();
-    stopping = flushed.catch(() => {});
-    return flushed;
+    return stopped;
   };
 
   plugin.schema = {

@@ -36,7 +36,7 @@ describe('signalk-engine-hours plugin', function () {
 
   function fakeRouter(routes) {
     const router = {};
-    ['get', 'put', 'patch', 'delete'].forEach((method) => {
+    ['get', 'put', 'post', 'patch', 'delete'].forEach((method) => {
       router[method] = (route, handler) => {
         routes[`${method.toUpperCase()} ${route}`] = handler;
       };
@@ -1271,14 +1271,15 @@ describe('signalk-engine-hours plugin', function () {
 
     it('adds to the trip, so undo keeps time counted since', async function () {
       run(MAIN, 60);
-      const trip = (body) =>
-        call('PUT /engines/:path/trip', { path: MAIN, body });
-      const { body } = await trip({ runTime: 0 });
+      const trip = (method, body) =>
+        call(`${method} /engines/:path/trip`, { path: MAIN, body });
+      const { body } = await trip('PUT', { runTime: 0 });
       deltaCallback(makeDelta(MAIN, 100, ts(90)));
-      const restored = await trip({ add: body.previous });
+      const restored = await trip('POST', { add: body.previous });
       assert.equal(restored.body.engine.runTimeTrip, 90);
-      assert.equal((await trip({ runTime: 0, add: 5 })).status, 400);
-      assert.equal((await trip({ add: -5 })).status, 400);
+      assert.equal((await trip('POST', {})).status, 400);
+      assert.equal((await trip('POST', { add: -5 })).status, 400);
+      assert.equal((await trip('PUT', { add: 5 })).status, 400);
     });
 
     it('takes a change back when it cannot be saved', async function () {
@@ -1471,6 +1472,55 @@ describe('signalk-engine-hours plugin', function () {
         assert.deepEqual(await stored(), [60, 60]);
       });
 
+      it('keeps what engines reported during a failed PUT /hours', async function () {
+        write.resetBehavior();
+        write.callThrough();
+        const old = '2020-01-01T00:00:00.000Z';
+        const idle = { runTime: 7, runTimeTrip: 7, running: false, time: old };
+        const port = 'propulsion.port.revolutions';
+        await legacyPut([{ path: MAIN, ...idle }]);
+        hold();
+        const bulk = legacyPut([
+          { path: MAIN, ...idle, runTime: 900 },
+          { path: port, ...idle },
+        ]);
+        await settle();
+        deltaCallback(makeDelta(MAIN, 100, ts(100)));
+        deltaCallback(makeDelta(port, 100, ts(100)));
+        deltaCallback(makeDelta(port, 100, ts(130)));
+        fail();
+        await bulk;
+        assert.deepEqual(
+          (await listed()).map((e) => [e.path, e.runTime, e.running]),
+          [
+            [MAIN, 7, true],
+            [port, 30, true],
+          ],
+        );
+      });
+
+      it('can start again while the last save is failing', async function () {
+        const waiting = call('PUT /engines/:path/trip', {
+          path: MAIN,
+          body: { runTime: 0 },
+        });
+        await settle();
+        const late = call('PATCH /engines/:path', {
+          path: MAIN,
+          body: { runTime: 5 },
+        });
+        const ended = plugin.stop();
+        plugin.start(defaultOptions);
+        fail();
+        await ended;
+        assert.equal((await waiting).status, 500);
+        assert.equal((await late).status, 503);
+        assert.deepEqual(
+          (await listed()).map((e) => [e.runTime, e.runTimeTrip]),
+          [[60, 60]],
+        );
+      });
+
       it('makes the next change wait, so undoing cannot distort it', async function () {
         const reset = call('PUT /engines/:path/trip', {
           path: MAIN,
@@ -1490,10 +1540,15 @@ describe('signalk-engine-hours plugin', function () {
 
     it('refuses a trip too long to store', async function () {
       run(MAIN, 60);
-      const trip = (body) =>
-        call('PUT /engines/:path/trip', { path: MAIN, body });
-      await trip({ runTime: 1e308 });
-      assert.equal((await trip({ add: 1e308 })).status, 400);
+      await call('PUT /engines/:path/trip', {
+        path: MAIN,
+        body: { runTime: 1e308 },
+      });
+      const { status } = await call('POST /engines/:path/trip', {
+        path: MAIN,
+        body: { add: 1e308 },
+      });
+      assert.equal(status, 400);
       assert.equal((await listed())[0].runTimeTrip, 1e308);
     });
 
@@ -1596,7 +1651,7 @@ describe('signalk-engine-hours plugin', function () {
       const router = fakeRouter({});
       router.access = (level) =>
         Object.fromEntries(
-          ['get', 'put'].map((method) => [
+          ['get', 'put', 'post'].map((method) => [
             method,
             (route) => {
               declared[`${method} ${route}`] = level;
@@ -1607,6 +1662,7 @@ describe('signalk-engine-hours plugin', function () {
       assert.deepEqual(declared, {
         'get /engines': 'readonly',
         'put /engines/:path/trip': 'readwrite',
+        'post /engines/:path/trip': 'readwrite',
       });
     });
   });
@@ -1732,6 +1788,25 @@ describe('signalk-engine-hours plugin', function () {
     }
   });
 
+  it('keeps when an engine last ran if it reports as stopped', async function () {
+    const main = 'propulsion.main.revolutions';
+    const time = '2026-01-05T10:00:00.000Z';
+    await fs.writeFile(
+      path.join(tmpDir, 'engines.json'),
+      JSON.stringify({
+        engines: { paths: [{ path: main, runTime: 5, runTimeTrip: 5, time }] },
+      }),
+    );
+    const routes = {};
+    plugin.registerWithRouter(fakeRouter(routes));
+    plugin.start(defaultOptions);
+    deltaCallback(makeDelta(main, 0, ts(0))); // before the stored hours are in
+    const { engines } = await new Promise((resolve) => {
+      routes['GET /engines']({}, { json: resolve });
+    });
+    assert.equal(engines[0].lastRun, time);
+  });
+
   describe('starting', function () {
     const MAIN = 'propulsion.main.revolutions';
     let routes;
@@ -1808,7 +1883,7 @@ describe('signalk-engine-hours plugin', function () {
             resolve(code);
             return put;
           },
-          send() {},
+          json() {},
         };
         routes['PUT /hours']({ body: { paths: [] } }, put);
       });

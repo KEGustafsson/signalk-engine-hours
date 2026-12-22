@@ -60,7 +60,7 @@ export const getEngines = () => request(`${BASE}/engines`);
 export const setTrip = (path, runTime) =>
   request(`${engineUrl(path)}/trip`, 'PUT', { runTime });
 export const addToTrip = (path, add) =>
-  request(`${engineUrl(path)}/trip`, 'PUT', { add });
+  request(`${engineUrl(path)}/trip`, 'POST', { add });
 export const updateEngine = (path, changes) =>
   request(engineUrl(path), 'PATCH', changes);
 export const removeEngine = (path) => request(engineUrl(path), 'DELETE');

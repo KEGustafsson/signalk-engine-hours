@@ -19,6 +19,7 @@ import {
 const REFRESH_MS = 5000;
 const UNDO_MS = 10000;
 const MESSAGE_MS = 5000;
+const LOST_MS = 60000; // time to reconnect and undo
 const PLUGIN_SETTINGS =
   '/admin/#/serverConfiguration/plugins/signalk-engine-hours';
 
@@ -94,13 +95,13 @@ function hideToast() {
   undoAction = null;
 }
 
-function showToast(text, undo = null) {
+function showToast(text, undo = null, time = undo ? UNDO_MS : MESSAGE_MS) {
   clearTimeout(toastTimer);
   undoAction = undo;
   $('toast-text').textContent = text;
   $('toast-undo').hidden = !undo;
   $('toast').hidden = false;
-  toastTimer = setTimeout(hideToast, undo ? UNDO_MS : MESSAGE_MS);
+  toastTimer = setTimeout(hideToast, time);
 }
 
 /* ---------- Engine cards ---------- */
@@ -292,13 +293,16 @@ async function resetTrip(engine) {
     // Added on top of anything counted since the reset.
     showToast(`${label} trip reset`, () => addToTrip(engine.path, previous));
   } catch (error) {
-    // Without an answer it may have been reset, and undo is gone. Say what the
-    // trip was, so it can be put back by hand.
-    showToast(
-      error.kind === 'offline'
-        ? `No answer from the server. The last known trip was ${editableHours(engine.runTimeTrip)} h.`
-        : `Trip not reset. ${error.message}.`,
-    );
+    if (error.kind === 'offline') {
+      // It may have been reset all the same. Offer to put the trip back.
+      showToast(
+        `No answer from the server. ${label} trip was ${editableHours(engine.runTimeTrip)} h.`,
+        () => setTrip(engine.path, engine.runTimeTrip),
+        LOST_MS,
+      );
+    } else {
+      showToast(`Trip not reset. ${error.message}.`);
+    }
     button.disabled = false;
   }
   resetting.delete(engine.path);
