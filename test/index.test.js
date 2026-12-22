@@ -1373,35 +1373,78 @@ describe('signalk-engine-hours plugin', function () {
         return [engine.runTime, engine.runTimeTrip];
       }
 
-      it('keeps time counted meanwhile and never stores the change', async function () {
+      it('keeps counting and never shows or stores the change', async function () {
         const reset = call('PUT /engines/:path/trip', {
           path: MAIN,
           body: { runTime: 0 },
         });
         await settle();
         deltaCallback(makeDelta(MAIN, 100, ts(90)));
-        assert.deepEqual(published(), [90, 30]);
+        assert.deepEqual(published(), [90, 90]);
+        assert.equal((await listed())[0].runTimeTrip, 90);
         clock.tick(5000); // the report's own save now waits behind the first
         fail();
         assert.equal((await reset).status, 500);
-        assert.deepEqual(published(), [90, 90]);
         // The retry hasn't run (its timer is faked): this is the queued save.
         assert.deepEqual(await stored(), [90, 90]);
         assert.equal(write.callCount, 2);
       });
 
-      it('adds what a removed engine counted from zero', async function () {
+      it('leaves an engine alone when removing it fails', async function () {
         const removal = call('DELETE /engines/:path', { path: MAIN });
         await settle();
         deltaCallback(makeDelta(MAIN, 100, ts(100)));
-        deltaCallback(makeDelta(MAIN, 100, ts(120)));
-        assert.deepEqual(published(), [20, 20]);
         fail();
         assert.equal((await removal).status, 500);
-        assert.deepEqual(published(), [80, 80]);
-        const [engine] = await listed();
-        assert.equal(engine.runTime, 80);
-        assert.equal(engine.lastRun, ts(120));
+        assert.deepEqual(published(), [100, 100]);
+        assert.equal((await listed())[0].runTime, 100);
+      });
+
+      it('adds what is counted while a change is being saved', async function () {
+        write.resetBehavior();
+        write.callThrough();
+        const port = 'propulsion.port.revolutions';
+        const until = {};
+        const slow = () =>
+          write.onCall(write.callCount).callsFake(async (...args) => {
+            await new Promise((resolve) => {
+              until.saved = resolve;
+            });
+            return write.wrappedMethod.apply(fs, args);
+          });
+        slow();
+        const edit = call('PATCH /engines/:path', {
+          path: MAIN,
+          body: { runTime: 1000, runTimeTrip: 0 },
+        });
+        await settle();
+        deltaCallback(makeDelta(MAIN, 100, ts(90)));
+        assert.equal((await listed())[0].runTime, 90);
+        until.saved();
+        const { body } = await edit;
+        assert.equal(body.engine.runTime, 1030);
+        assert.equal(body.engine.runTimeTrip, 30);
+
+        slow();
+        const bulk = legacyPut([
+          { path: port, runTime: 5, runTimeTrip: 5 },
+          { path: MAIN, runTime: 2000, runTimeTrip: 2000 },
+        ]);
+        await settle();
+        deltaCallback(makeDelta(port, 100, ts(100)));
+        deltaCallback(makeDelta(port, 100, ts(120)));
+        deltaCallback(makeDelta('propulsion.gen.revolutions', 0, ts(120)));
+        deltaCallback(makeDelta(MAIN, 0, ts(100)));
+        until.saved();
+        assert.equal(await bulk, 'OK');
+        assert.deepEqual(
+          (await listed()).map((e) => [e.id, e.runTime, e.running]),
+          [
+            ['port', 25, true],
+            ['main', 2010, false],
+            ['gen', 0, false],
+          ],
+        );
       });
 
       it('keeps the hours when the plugin stops meanwhile', async function () {
@@ -1437,13 +1480,14 @@ describe('signalk-engine-hours plugin', function () {
         assert.deepEqual(
           (await listed()).map((e) => [e.path, e.runTime, e.running]),
           [
-            [MAIN, 67, true],
+            // Running since 60 s, so 100 s more until 160 s.
+            [MAIN, 107, true],
             [other, 500, false],
           ],
         );
       });
 
-      it('takes back a failed PUT /hours and makes it wait its turn', async function () {
+      it('ignores a failed PUT /hours, which waits its turn', async function () {
         const reset = call('PUT /engines/:path/trip', {
           path: MAIN,
           body: { runTime: 0 },
@@ -1459,7 +1503,8 @@ describe('signalk-engine-hours plugin', function () {
         failSecond();
         assert.equal(await bulk, 'Failed to save data');
         const [engine] = await listed();
-        assert.equal(engine.runTime, 60);
+        assert.equal(engine.runTime, 90);
+        assert.equal(engine.running, false);
       });
 
       it('keeps the hours when stopped twice', async function () {
@@ -1493,7 +1538,7 @@ describe('signalk-engine-hours plugin', function () {
         assert.deepEqual(
           (await listed()).map((e) => [e.path, e.runTime, e.running]),
           [
-            [MAIN, 7, true],
+            [MAIN, 47, true],
             [port, 30, true],
           ],
         );

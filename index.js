@@ -84,11 +84,10 @@ module.exports = function createPlugin(app) {
     await rename(tmpFile, enginesFile);
   }
 
-  // Saves queue up and run one at a time. Each writes the hours as they are when
-  // it runs, and `undo` takes a change back before the next one runs, so a change
-  // that failed to save is never written later.
-  function writeToPersistentStore(data, undo = () => {}) {
-    // A write of the latest state supersedes any pending debounced write.
+  // Saves run one at a time, in order. Each stores the hours as they are when it
+  // runs.
+  function queueSave(job) {
+    // This save covers any pending debounced one.
     if (writeTimer) {
       clearTimeout(writeTimer);
       writeTimer = null;
@@ -98,12 +97,37 @@ module.exports = function createPlugin(app) {
       // Keep the chain alive after a failed write, but don't swallow silently —
       // the failing caller logs its own error; this surfaces stale ones too.
       .catch((err) => app.debug(`Previous write failed: ${err.message}`))
-      .then(() => save(data))
-      .catch((err) => {
-        undo();
-        throw err;
-      });
+      .then(job);
     return writePromise;
+  }
+
+  function writeToPersistentStore(data) {
+    return queueSave(() => save(data));
+  }
+
+  // Saves a change to the engines first and applies it once that worked, so a
+  // change that can't be saved never shows anywhere. `edits` maps an engine to
+  // its new values, `arrange` returns the new list. Time that engines count while
+  // the save is pending is added to the values they get.
+  function saveChange(edits, arrange = (paths) => paths) {
+    const list = engines;
+    const start = new Map(
+      Array.from(edits.keys(), (engine) => [engine, { ...engine }]),
+    );
+    const edited = (engine) => {
+      const next = { ...engine, ...edits.get(engine) };
+      ['runTime', 'runTimeTrip'].forEach((key) => {
+        if (edits.has(engine) && key in edits.get(engine)) {
+          next[key] += engine[key] - start.get(engine)[key];
+        }
+      });
+      return next;
+    };
+    return queueSave(async () => {
+      await save({ paths: arrange(list.paths).map(edited) });
+      edits.forEach((values, engine) => Object.assign(engine, edited(engine)));
+      list.paths = arrange(list.paths);
+    });
   }
 
   function scheduleDebouncedWrite() {
@@ -544,44 +568,6 @@ module.exports = function createPlugin(app) {
       );
     }
 
-    // Replaces the list of engines and returns a function that takes it back.
-    // Time counted in between is kept either way.
-    function replaceEngines(paths) {
-      const list = engines;
-      const before = list.paths;
-      const start = new Map(paths.map((item) => [item, { ...item }]));
-      list.paths = paths;
-      return () => {
-        const after = list.paths;
-        list.paths = [...before];
-        after.forEach((item) => {
-          const engine = before.find((old) => old.path === item.path);
-          if (engine === item) return;
-          // An engine that reported as new counted from zero.
-          const known = start.get(item);
-          const from = known || { runTime: 0, runTimeTrip: 0 };
-          const seconds = item.runTime - from.runTime;
-          const tripSeconds = item.runTimeTrip - from.runTimeTrip;
-          const reported =
-            !known ||
-            seconds > 0 ||
-            item.running !== known.running ||
-            item.time !== known.time;
-          if (!reported) return;
-          if (engine) {
-            addCounted(engine, item, seconds, tripSeconds);
-          } else {
-            list.paths.push({
-              ...item,
-              runTime: seconds,
-              runTimeTrip: tripSeconds,
-            });
-          }
-        });
-        list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
-      };
-    }
-
     // Publishes the engines and stops the timers of those that are gone.
     function publishEngines() {
       const keep = new Set(engines.paths.map((engine) => engine.path));
@@ -593,8 +579,8 @@ module.exports = function createPlugin(app) {
       engines.paths.forEach((engine) => reportData(engine, { stampNow: true }));
     }
 
-    // Changes wait until the one before is saved or taken back, so two people
-    // can't undo each other's changes. `run` returns a promise for that.
+    // Changes run one at a time: each starts from what the one before left.
+    // `run` returns a promise that settles when its change is saved.
     function inTurn(res, run) {
       const list = engines;
       lastChange = lastChange
@@ -627,40 +613,31 @@ module.exports = function createPlugin(app) {
       };
     }
 
-    // Applies `changes` to the engine and returns a function that takes them
-    // back. Running time counted in between is kept either way.
-    function applyChanges(engine, changes) {
-      const before = { ...engine };
-      Object.assign(engine, changes);
-      return () => {
-        Object.keys(changes).forEach((key) => {
-          const counted =
-            typeof changes[key] === 'number'
-              ? engine[key] - changes[key]
-              : null;
-          Object.assign(engine, {
-            [key]: counted === null ? before[key] : before[key] + counted,
-          });
-        });
-        // A report during the save may have published the change already.
-        reportData(engine, { stampNow: true });
-      };
-    }
-
-    // Persists a change that was just applied. The answer matches what is
-    // stored: `undo` runs if saving fails, `done` returns the reply if it works.
-    function saveAndSend(res, undo, done) {
-      return writeToPersistentStore(engines, undo).then(
+    // Saves a change and answers: `done` applies the consequences and returns the
+    // reply, `failed` answers when saving didn't work.
+    function answerWhenSaved(saving, done, failed) {
+      return saving.then(
         () => {
-          const reply = done();
+          done();
           updateStatus();
-          res.json(reply);
         },
         (err) => {
           app.debug(`Write error: ${err.message}`);
-          scheduleDebouncedWrite(); // retry with the hours as they are now
-          res.status(500).json({ message: 'Failed to save data' });
+          scheduleDebouncedWrite(); // the hours themselves still need saving
+          failed();
         },
+      );
+    }
+
+    // Saves new values for one engine, publishes them and answers with `reply`.
+    function saveEngine(res, engine, values, reply = {}) {
+      return answerWhenSaved(
+        saveChange(new Map([[engine, values]])),
+        () => {
+          reportData(engine, { stampNow: true });
+          res.json({ ...reply, engine: describeEngine(engine) });
+        },
+        () => res.status(500).json({ message: 'Failed to save data' }),
       );
     }
 
@@ -687,10 +664,7 @@ module.exports = function createPlugin(app) {
         return undefined;
       }
       const previous = engine.runTimeTrip;
-      return saveAndSend(res, applyChanges(engine, { runTimeTrip }), () => {
-        reportData(engine, { stampNow: true });
-        return { previous, engine: describeEngine(engine) };
-      });
+      return saveEngine(res, engine, { runTimeTrip }, { previous });
     }
 
     // Sets the trip counter. Everyday action, so it only needs write access.
@@ -737,23 +711,22 @@ module.exports = function createPlugin(app) {
         counters.forEach((key) => {
           changes[key] = body[key];
         });
-        return saveAndSend(res, applyChanges(engine, changes), () => {
-          if (counters.length) reportData(engine, { stampNow: true });
-          return { engine: describeEngine(engine) };
-        });
+        return saveEngine(res, engine, changes);
       }),
     );
 
     router.delete(
       '/engines/:path',
       changeEngine((engine, req, res) => {
-        const undo = replaceEngines(
-          engines.paths.filter((item) => item !== engine),
+        const without = (paths) => paths.filter((item) => item !== engine);
+        return answerWhenSaved(
+          saveChange(new Map(), without),
+          () => {
+            publishEngines();
+            res.json({ removed: engine.path });
+          },
+          () => res.status(500).json({ message: 'Failed to save data' }),
         );
-        return saveAndSend(res, undo, () => {
-          publishEngines();
-          return { removed: engine.path };
-        });
       }),
     );
 
@@ -784,32 +757,59 @@ module.exports = function createPlugin(app) {
         new Set(paths.map((p) => p.path)).size === paths.length
       ) {
         inTurn(res, () => {
-          const names = new Map(engines.paths.map((p) => [p.path, p.name]));
-          const undo = replaceEngines(
-            paths.map((p) => ({
-              path: p.path,
-              // Clients that predate names don't send one: keep what is stored.
-              name: 'name' in p ? sanitizeName(p.name) : names.get(p.path),
-              runTime: p.runTime,
-              runTimeTrip: p.runTimeTrip,
-              running: !!p.running,
-              time:
-                typeof p.time === 'string' && !Number.isNaN(Date.parse(p.time))
+          const before = [...engines.paths];
+          const edits = new Map();
+          const added = [];
+          paths.forEach((p) => {
+            const engine = before.find((item) => item.path === p.path);
+            const { runTime, runTimeTrip } = p;
+            if (engine) {
+              // Whether and when it ran is for the engine to report. Clients that
+              // predate names don't send one: keep what is stored.
+              edits.set(engine, {
+                runTime,
+                runTimeTrip,
+                ...('name' in p ? { name: sanitizeName(p.name) } : {}),
+              });
+            } else {
+              added.push({
+                path: p.path,
+                name: sanitizeName(p.name),
+                runTime,
+                runTimeTrip,
+                running: false,
+                time: Number.isFinite(Date.parse(p.time))
                   ? p.time
                   : new Date().toISOString(),
-            })),
-          );
-          return writeToPersistentStore(engines, undo).then(
+              });
+            }
+          });
+          // Engines first seen while saving stay, and add to an entry sent for
+          // them.
+          const arrange = (live) => {
+            const seen = live.filter((item) => !before.includes(item));
+            const list = { paths: seen };
+            mergeStored(
+              list,
+              added.map((item) => ({ ...item })),
+            );
+            const kept = [
+              ...before.filter((item) => edits.has(item)),
+              ...list.paths,
+            ];
+            // In the order sent, then the ones first seen meanwhile.
+            const order = new Map(paths.map((p, index) => [p.path, index]));
+            const rank = ({ path }) =>
+              order.has(path) ? order.get(path) : paths.length;
+            return kept.sort((a, b) => rank(a) - rank(b));
+          };
+          return answerWhenSaved(
+            saveChange(edits, arrange),
             () => {
               publishEngines();
-              updateStatus();
               res.status(200).send('OK');
             },
-            (err) => {
-              app.debug(`Write error: ${err.message}`);
-              scheduleDebouncedWrite(); // retry with the hours as they are now
-              res.status(500).send('Failed to save data');
-            },
+            () => res.status(500).send('Failed to save data'),
           );
         });
       } else {

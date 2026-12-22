@@ -281,6 +281,16 @@ async function refresh() {
 
 const labelOf = (engine) => cards.get(engine.path)?.parts.name.textContent;
 
+// Undoes a reset that may or may not have happened. `engine` is as it was before.
+async function restoreTrip(engine) {
+  const { engines } = await getEngines();
+  const now = engines.find((item) => item.path === engine.path);
+  // A trip only gets shorter by a reset. Adding keeps the time counted since.
+  if (!now || now.runTimeTrip < engine.runTimeTrip) {
+    await addToTrip(engine.path, engine.runTimeTrip);
+  }
+}
+
 async function resetTrip(engine) {
   if (resetting.has(engine.path)) return;
   const label = labelOf(engine);
@@ -297,7 +307,7 @@ async function resetTrip(engine) {
       // It may have been reset all the same. Offer to put the trip back.
       showToast(
         `No answer from the server. ${label} trip was ${editableHours(engine.runTimeTrip)} h.`,
-        () => setTrip(engine.path, engine.runTimeTrip),
+        () => restoreTrip(engine),
         LOST_MS,
       );
     } else {
