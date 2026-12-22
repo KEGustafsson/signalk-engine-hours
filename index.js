@@ -478,6 +478,8 @@ module.exports = function createPlugin(app) {
             [key]: counted === null ? before[key] : before[key] + counted,
           });
         });
+        // A report during the save may have published the change already.
+        reportData(engine, { stampNow: true });
       };
     }
 
@@ -577,11 +579,19 @@ module.exports = function createPlugin(app) {
         const index = engines.paths.indexOf(engine);
         engines.paths = engines.paths.filter((item) => item !== engine);
         const undo = () => {
-          // It may have reported again meanwhile: put its hours back first.
-          engines.paths = engines.paths.filter(
-            (item) => item.path !== engine.path,
-          );
+          // If it reported again meanwhile it was counting from zero: add that.
+          const again = engines.paths.find((item) => item.path === engine.path);
+          if (again) {
+            engines.paths = engines.paths.filter((item) => item !== again);
+            Object.assign(engine, {
+              runTime: engine.runTime + again.runTime,
+              runTimeTrip: engine.runTimeTrip + again.runTimeTrip,
+              running: again.running,
+              time: again.time,
+            });
+          }
           engines.paths.splice(index, 0, engine);
+          reportData(engine, { stampNow: true });
         };
         saveAndSend(res, undo, () => {
           if (!engines.paths.some((item) => item.path === engine.path)) {

@@ -1281,7 +1281,10 @@ describe('signalk-engine-hours plugin', function () {
       await call('PATCH /engines/:path', { path: MAIN, body: { name: 'A' } });
       const before = await listed();
       await fs.rm(tmpDir, { recursive: true });
-      app.handleMessage.resetHistory();
+      const published = () =>
+        app.handleMessage.lastCall.args[1].updates[0].values.map(
+          (v) => v.value,
+        );
 
       const attempts = [
         ['PUT /engines/:path/trip', { runTime: 0 }],
@@ -1293,18 +1296,31 @@ describe('signalk-engine-hours plugin', function () {
         // eslint-disable-next-line no-await-in-loop
         const { status } = await call(route, { path: MAIN, body });
         assert.equal(status, 500);
+        assert.deepEqual(published(), [60, 60]);
       }
       assert.deepEqual(await listed(), before);
-      assert.equal(app.handleMessage.called, false);
 
-      // Time counted while a failing save was pending is kept.
-      const pending = call('PUT /engines/:path/trip', {
+      // Reports during a failing save: their time is kept, and the last thing
+      // published is the restored hours.
+      const reset = call('PUT /engines/:path/trip', {
         path: MAIN,
         body: { runTime: 0 },
       });
       deltaCallback(makeDelta(MAIN, 100, ts(90)));
-      assert.equal((await pending).status, 500);
-      assert.equal((await listed())[0].runTimeTrip, 90);
+      assert.deepEqual(published(), [90, 30]);
+      assert.equal((await reset).status, 500);
+      assert.deepEqual(published(), [90, 90]);
+
+      const removal = call('DELETE /engines/:path', { path: MAIN });
+      deltaCallback(makeDelta(MAIN, 100, ts(100)));
+      deltaCallback(makeDelta(MAIN, 100, ts(120)));
+      assert.deepEqual(published(), [20, 20]);
+      assert.equal((await removal).status, 500);
+      assert.deepEqual(published(), [110, 110]);
+      const [engine] = await listed();
+      assert.equal(engine.name, 'A');
+      assert.equal(engine.runTime, 110);
+      assert.equal(engine.lastRun, ts(120));
       await fs.mkdir(tmpDir);
     });
 
