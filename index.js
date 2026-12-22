@@ -495,6 +495,9 @@ module.exports = function createPlugin(app) {
         .catch((err) => {
           app.debug(`Write error: ${err.message}`);
           undo();
+          // A save queued meanwhile still holds the change: store what is true
+          // now after it. This also retries.
+          scheduleDebouncedWrite();
           res.status(500).json({ message: 'Failed to save data' });
         });
     }

@@ -1324,6 +1324,45 @@ describe('signalk-engine-hours plugin', function () {
       await fs.mkdir(tmpDir);
     });
 
+    it('does not let a save queued behind a failed one store the change', async function () {
+      // Load a copy of the plugin whose file writes this test controls.
+      const write = sinon.stub(fs, 'writeFile').callThrough();
+      const clock = sinon.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      });
+      try {
+        delete require.cache[require.resolve('../index')];
+        // eslint-disable-next-line global-require
+        plugin = require('../index')(app);
+        routes = {};
+        plugin.registerWithRouter(fakeRouter(routes));
+        plugin.start(defaultOptions);
+        run(MAIN, 60);
+
+        let fail;
+        write.onFirstCall().returns(
+          new Promise((resolve, reject) => {
+            fail = () => reject(new Error('disk full'));
+          }),
+        );
+        const reset = call('PUT /engines/:path/trip', {
+          path: MAIN,
+          body: { runTime: 0 },
+        });
+        deltaCallback(makeDelta(MAIN, 100, ts(90)));
+        clock.tick(5000); // the report's own save now waits behind the first
+        fail();
+        assert.equal((await reset).status, 500);
+        await plugin.stop();
+        const file = await fs.readFile(path.join(tmpDir, 'engines.json'));
+        assert.equal(JSON.parse(file).engines.paths[0].runTimeTrip, 90);
+      } finally {
+        clock.restore();
+        write.restore();
+        delete require.cache[require.resolve('../index')];
+      }
+    });
+
     it('changes only the fields sent, keeping hours accrued meanwhile', async function () {
       run(MAIN, 60);
       deltaCallback(makeDelta(MAIN, 100, ts(120)));
