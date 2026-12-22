@@ -1,3 +1,4 @@
+const { randomBytes } = require('crypto');
 const { readFile, writeFile, rename } = require('fs/promises');
 const { join } = require('path');
 const { version } = require('./package.json');
@@ -158,8 +159,10 @@ module.exports = function createPlugin(app) {
     return writePromise;
   }
 
+  const isDuration = (val) => Number.isFinite(val) && val >= 0;
+
   function sanitizeNumber(val, fallback) {
-    return Number.isFinite(val) && val >= 0 ? val : fallback;
+    return isDuration(val) ? val : fallback;
   }
 
   // Returns a trimmed display name, or undefined for "no custom name".
@@ -170,11 +173,23 @@ module.exports = function createPlugin(app) {
     return name ? name.slice(0, MAX_NAME_LENGTH) : undefined;
   }
 
-  // The latest trip reset that can still be undone, or null.
-  function loadTripReset(val) {
-    if (!val || typeof val.id !== 'string') return null;
-    if (!Number.isFinite(val.previous) || val.previous < 0) return null;
-    return { id: val.id, previous: val.previous };
+  // Every trip has an id. A reset names the trip it ends, so a late or repeated
+  // request can't end a newer one. Anything else that sets the trip counter
+  // starts a new trip too.
+  const newTrip = (runTimeTrip, lastTrip = null) => ({
+    runTimeTrip,
+    tripId: randomBytes(8).toString('hex'),
+    lastTrip, // { id, runTime } of the trip a reset ended, for undo
+  });
+
+  function loadTrip(p) {
+    const trip = newTrip(sanitizeNumber(p.runTimeTrip, 0));
+    if (typeof p.tripId === 'string' && p.tripId) trip.tripId = p.tripId;
+    const last = p.lastTrip;
+    if (last && typeof last.id === 'string' && isDuration(last.runTime)) {
+      trip.lastTrip = { id: last.id, runTime: last.runTime };
+    }
+    return trip;
   }
 
   // Reads the stored engines, or returns null if the content makes no sense.
@@ -208,8 +223,7 @@ module.exports = function createPlugin(app) {
         path: p.path,
         name: sanitizeName(p.name),
         runTime: sanitizeNumber(p.runTime, 0),
-        runTimeTrip: sanitizeNumber(p.runTimeTrip, 0),
-        tripReset: loadTripReset(p.tripReset),
+        ...loadTrip(p),
         running: false, // intentionally non-durable: prevents phantom time accrual across restarts
         time: Number.isFinite(Date.parse(p.time))
           ? p.time
@@ -290,6 +304,7 @@ module.exports = function createPlugin(app) {
       name: engine.name || null,
       runTime: engine.runTime,
       runTimeTrip: engine.runTimeTrip,
+      tripId: engine.tripId,
       running: isRunning(engine),
       lastRun: engine.runTime > 0 ? engine.time : null,
     };
@@ -486,7 +501,7 @@ module.exports = function createPlugin(app) {
               engine = {
                 path: v.path,
                 runTime: 0,
-                runTimeTrip: 0,
+                ...newTrip(0),
                 running: false,
                 time: new Date().toISOString(),
               };
@@ -649,8 +664,6 @@ module.exports = function createPlugin(app) {
       );
     }
 
-    const isDuration = (val) => Number.isFinite(val) && val >= 0;
-
     access('readonly').get('/engines', async (req, res) => {
       await loaded;
       const mode =
@@ -666,57 +679,57 @@ module.exports = function createPlugin(app) {
       });
     });
 
-    const isResetId = (val) =>
-      typeof val === 'string' && val.length > 0 && val.length <= 64;
+    // For the two everyday trip actions, which only need write access. Both name
+    // the trip that a reset ends.
+    function changeTrip(handler) {
+      return changeEngine((engine, req, res) => {
+        const id = req.body && req.body.tripId;
+        if (typeof id !== 'string' || !id) {
+          res.status(400).json({ message: 'Send the tripId' });
+          return undefined;
+        }
+        const last = engine.lastTrip;
+        const ended = last && last.id === id ? last : null;
+        return handler(engine, id, ended, res);
+      });
+    }
 
-    // Sets the trip counter. Everyday action, so it only needs write access. With
-    // an `id` the change can be undone, even if its answer never arrived.
-    access('readwrite').put(
-      '/engines/:path/trip',
-      changeEngine((engine, req, res) => {
-        const { runTime, id } = req.body || {};
-        if (!isDuration(runTime) || (id !== undefined && !isResetId(id))) {
-          res.status(400).json({ message: 'Send seconds >= 0' });
+    // Ends this trip and starts a new one from zero.
+    access('readwrite').post(
+      '/engines/:path/trip/reset',
+      changeTrip((engine, id, ended, res) => {
+        if (ended) {
+          // The same request again, repeated by a person, a browser or a proxy.
+          res.json({ engine: describeEngine(engine) });
           return undefined;
         }
-        const last = engine.tripReset;
-        if (id && last && last.id === id) {
-          // The same request again, repeated by a browser or a proxy.
-          res.json({ previous: last.previous, engine: describeEngine(engine) });
+        if (engine.tripId !== id) {
+          res.status(409).json({ message: 'The trip has changed' });
           return undefined;
         }
-        const previous = engine.runTimeTrip;
         return saveEngine(
           res,
           engine,
-          { runTimeTrip: runTime, tripReset: id ? { id, previous } : null },
-          { previous },
+          newTrip(0, { id, runTime: engine.runTimeTrip }),
         );
       }),
     );
 
-    // Undoes the trip reset with this id, keeping time counted since. Answers
-    // `undone: false` if it never happened or the trip was changed after it.
+    // Takes back the reset of this trip, keeping time counted since. Answers
+    // `undone: false` if there is nothing to take back.
     access('readwrite').post(
       '/engines/:path/trip/undo',
-      changeEngine((engine, req, res) => {
-        const id = req.body && req.body.id;
-        if (!isResetId(id)) {
-          res.status(400).json({ message: 'Send the id of the reset' });
-          return undefined;
+      changeTrip((engine, id, ended, res) => {
+        const runTimeTrip = engine.runTimeTrip + (ended ? ended.runTime : 0);
+        // A reset that hasn't arrived yet must not go through after its undo, so
+        // the trip gets a new id in that case too.
+        if ((ended || engine.tripId === id) && isDuration(runTimeTrip)) {
+          return saveEngine(res, engine, newTrip(runTimeTrip), {
+            undone: !!ended,
+          });
         }
-        const last = engine.tripReset;
-        const runTimeTrip = last && engine.runTimeTrip + last.previous;
-        if (!last || last.id !== id || !isDuration(runTimeTrip)) {
-          res.json({ undone: false, engine: describeEngine(engine) });
-          return undefined;
-        }
-        return saveEngine(
-          res,
-          engine,
-          { runTimeTrip, tripReset: null },
-          { undone: true },
-        );
+        res.json({ undone: false, engine: describeEngine(engine) });
+        return undefined;
       }),
     );
 
@@ -740,10 +753,10 @@ module.exports = function createPlugin(app) {
         }
         const changes = {};
         if (has('name')) changes.name = sanitizeName(body.name);
-        counters.forEach((key) => {
-          changes[key] = body[key];
-        });
-        if (has('runTimeTrip')) changes.tripReset = null;
+        if (has('runTime')) changes.runTime = body.runTime;
+        if (has('runTimeTrip')) {
+          Object.assign(changes, newTrip(body.runTimeTrip));
+        }
         return saveEngine(res, engine, changes);
       }),
     );
@@ -810,8 +823,7 @@ module.exports = function createPlugin(app) {
               // predate names don't send one: keep what is stored.
               edits.set(engine, {
                 runTime,
-                runTimeTrip,
-                tripReset: null,
+                ...newTrip(runTimeTrip),
                 ...('name' in p ? { name: sanitizeName(p.name) } : {}),
               });
             } else {
@@ -819,7 +831,7 @@ module.exports = function createPlugin(app) {
                 path: p.path,
                 name: sanitizeName(p.name),
                 runTime,
-                runTimeTrip,
+                ...newTrip(runTimeTrip),
                 running: false,
                 time: Number.isFinite(Date.parse(p.time))
                   ? p.time

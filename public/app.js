@@ -282,21 +282,20 @@ async function refresh() {
 const labelOf = (engine) => cards.get(engine.path)?.parts.name.textContent;
 
 async function resetTrip(engine) {
+  const { tripId } = engine;
   if (resetting.has(engine.path)) return;
   const label = labelOf(engine);
   const button = cards.get(engine.path).parts.reset;
-  // crypto.randomUUID() needs https, which boat servers rarely have.
-  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // The server knows whether this reset happened and what the trip was.
   const undo = async () =>
-    (await undoTripReset(engine.path, id)).undone
+    (await undoTripReset(engine.path, tripId)).undone
       ? 'Trip hours restored'
       : 'Nothing to undo. The trip wasn’t reset, or was changed since.';
   // A second tap would find an empty trip and spoil the undo.
   resetting.add(engine.path);
   button.disabled = true;
   try {
-    await resetTripHours(engine.path, id);
+    await resetTripHours(engine.path, tripId);
     showToast(`${label} trip reset`, undo);
   } catch (error) {
     if (error.kind === 'offline') {

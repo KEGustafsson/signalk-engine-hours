@@ -6,7 +6,7 @@ const TIMEOUT_MS = 10000;
 export class ApiError extends Error {
   constructor(kind, message) {
     super(message);
-    this.kind = kind; // 'offline' | 'denied' | 'missing' | 'invalid' | 'server'
+    this.kind = kind; // 'offline' | 'denied' | 'missing' | 'invalid' | 'changed' | 'server'
   }
 }
 
@@ -45,6 +45,9 @@ async function request(url, method = 'GET', body = undefined) {
   if (response.status === 400) {
     throw new ApiError('invalid', 'The server didn’t accept that value');
   }
+  if (response.status === 409) {
+    throw new ApiError('changed', 'It was changed on another device');
+  }
   if (!response.ok) {
     throw new ApiError('server', 'The server couldn’t save or load the hours');
   }
@@ -59,11 +62,11 @@ async function request(url, method = 'GET', body = undefined) {
 const engineUrl = (path) => `${BASE}/engines/${encodeURIComponent(path)}`;
 
 export const getEngines = () => request(`${BASE}/engines`);
-// `id` names the reset, so it can be undone even if its answer gets lost.
-export const resetTripHours = (path, id) =>
-  request(`${engineUrl(path)}/trip`, 'PUT', { runTime: 0, id });
-export const undoTripReset = (path, id) =>
-  request(`${engineUrl(path)}/trip/undo`, 'POST', { id });
+// Both name the trip to end. Undo works even if the reset's answer got lost.
+export const resetTripHours = (path, tripId) =>
+  request(`${engineUrl(path)}/trip/reset`, 'POST', { tripId });
+export const undoTripReset = (path, tripId) =>
+  request(`${engineUrl(path)}/trip/undo`, 'POST', { tripId });
 export const updateEngine = (path, changes) =>
   request(engineUrl(path), 'PATCH', changes);
 export const removeEngine = (path) => request(engineUrl(path), 'DELETE');

@@ -36,14 +36,14 @@ Hours are published in seconds as `propulsion.<engine>.runTime` and `propulsion.
 
 The HTTP API is under `/plugins/signalk-engine-hours`. Durations are in seconds and `:path` is the monitored path, for example `propulsion.port.revolutions`.
 
-| Request                         | Body                                                             | Access |
-| ------------------------------- | ---------------------------------------------------------------- | ------ |
-| `GET /engines`                  |                                                                  | read   |
-| `PUT /engines/:path/trip`       | `{ "runTime": 0 }`, plus an `id` of your choice to undo it later | write  |
-| `POST /engines/:path/trip/undo` | `{ "id": "abc" }` undoes that reset                              | write  |
-| `PATCH /engines/:path`          | any of `name`, `runTime`, `runTimeTrip`                          | admin  |
-| `DELETE /engines/:path`         |                                                                  | admin  |
-| `GET /hours`, `PUT /hours`      | the whole list, kept for older clients                           | admin  |
+| Request                          | Body                                       | Access |
+| -------------------------------- | ------------------------------------------ | ------ |
+| `GET /engines`                   |                                            | read   |
+| `POST /engines/:path/trip/reset` | `{ "tripId": "…" }` from `GET /engines`    | write  |
+| `POST /engines/:path/trip/undo`  | the same `tripId`, to take that reset back | write  |
+| `PATCH /engines/:path`           | any of `name`, `runTime`, `runTimeTrip`    | admin  |
+| `DELETE /engines/:path`          |                                            | admin  |
+| `GET /hours`, `PUT /hours`       | the whole list, kept for older clients     | admin  |
 
 ## Versions
 
