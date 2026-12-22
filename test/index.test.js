@@ -1141,13 +1141,17 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(app.handleMessage.callCount, before);
     });
 
-    it('publishes PUT edits immediately and drops removed engines', function () {
+    it('publishes PUT edits immediately and drops removed engines', async function () {
       const routes = {};
       plugin.registerWithRouter(fakeRouter(routes));
       plugin.start({ ...defaultOptions, minReportInterval: 1 });
       stopEngineAt(60);
       deltaCallback(makeDelta('propulsion.port.revolutions', 0, ts(60)));
-      const res = { status: sinon.stub().returnsThis(), send: sinon.stub() };
+      let answered;
+      const answer = new Promise((resolve) => {
+        answered = resolve;
+      });
+      const res = { status: sinon.stub().returnsThis(), send: answered };
       clock.tick(HOUR / 2);
       const staleTime = ts(0);
       routes['PUT /hours'](
@@ -1160,6 +1164,7 @@ describe('signalk-engine-hours plugin', function () {
         },
         res,
       );
+      assert.equal(await answer, 'OK');
       const after = valueReports();
       const putReport = after[after.length - 1];
       assert.equal(putReport.values[0].path, 'propulsion.main.runTime');
@@ -1338,6 +1343,23 @@ describe('signalk-engine-hours plugin', function () {
           wait(r, 50);
         });
 
+      // Holds the next save instead, until the returned function fails it.
+      function hold() {
+        write.onCall(write.callCount).returns(
+          new Promise((resolve, reject) => {
+            fail = () => reject(new Error('disk full'));
+          }),
+        );
+        return fail;
+      }
+
+      function legacyPut(paths) {
+        return new Promise((resolve) => {
+          const res = { status: () => res, send: resolve };
+          routes['PUT /hours']({ body: { paths } }, res);
+        });
+      }
+
       const published = () =>
         app.handleMessage.lastCall.args[1].updates[0].values.map(
           (v) => v.value,
@@ -1393,6 +1415,59 @@ describe('signalk-engine-hours plugin', function () {
         await stopped;
         assert.deepEqual(await stored(), [60, 60]);
         clock.tick(60000); // nothing may be saved after stopping
+        assert.deepEqual(await stored(), [60, 60]);
+      });
+
+      it('does not mix a failed removal with another stored entry', async function () {
+        write.resetBehavior();
+        write.callThrough();
+        const other = 'propulsion.main.state';
+        await legacyPut([
+          { path: MAIN, runTime: 7, runTimeTrip: 7 },
+          { path: other, runTime: 500, runTimeTrip: 500 },
+        ]);
+        hold();
+        const removal = call('DELETE /engines/:path', { path: MAIN });
+        await settle();
+        deltaCallback(makeDelta(MAIN, 100, ts(100)));
+        deltaCallback(makeDelta(MAIN, 100, ts(160)));
+        fail();
+        assert.equal((await removal).status, 500);
+        assert.deepEqual(
+          (await listed()).map((e) => [e.path, e.runTime, e.running]),
+          [
+            [MAIN, 67, true],
+            [other, 500, false],
+          ],
+        );
+      });
+
+      it('takes back a failed PUT /hours and makes it wait its turn', async function () {
+        const reset = call('PUT /engines/:path/trip', {
+          path: MAIN,
+          body: { runTime: 0 },
+        });
+        const bulk = legacyPut([{ path: MAIN, runTime: 5, runTimeTrip: 5 }]);
+        await settle();
+        const failFirst = fail;
+        const failSecond = hold();
+        failFirst();
+        assert.equal((await reset).status, 500);
+        await settle();
+        deltaCallback(makeDelta(MAIN, 0, ts(90)));
+        failSecond();
+        assert.equal(await bulk, 'Failed to save data');
+        const [engine] = await listed();
+        assert.equal(engine.runTime, 60);
+      });
+
+      it('keeps the hours when stopped twice', async function () {
+        clock.tick(5000);
+        await settle();
+        const first = plugin.stop();
+        const again = plugin.stop();
+        fail();
+        await Promise.all([first, again]);
         assert.deepEqual(await stored(), [60, 60]);
       });
 
@@ -1655,6 +1730,90 @@ describe('signalk-engine-hours plugin', function () {
       await fs.mkdir(tmpDir);
       /* eslint-enable no-await-in-loop */
     }
+  });
+
+  describe('starting', function () {
+    const MAIN = 'propulsion.main.revolutions';
+    let routes;
+    let read;
+
+    beforeEach(async function () {
+      await fs.writeFile(
+        path.join(tmpDir, 'engines.json'),
+        JSON.stringify({
+          engines: { paths: [{ path: MAIN, runTime: 500, runTimeTrip: 5 }] },
+        }),
+      );
+      // Reading the file waits until finish() is called.
+      const original = fs.readFile;
+      read = sinon.stub(fs, 'readFile');
+      read.callsFake(async (...args) => {
+        await new Promise((resolve) => {
+          read.finish = resolve;
+        });
+        return original.apply(fs, args);
+      });
+      delete require.cache[require.resolve('../index')];
+      // eslint-disable-next-line global-require
+      plugin = require('../index')(app);
+      routes = {};
+      plugin.registerWithRouter(fakeRouter(routes));
+      plugin.start(defaultOptions);
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    afterEach(function () {
+      read.restore();
+      delete require.cache[require.resolve('../index')];
+    });
+
+    async function stored() {
+      read.restore();
+      const file = await fs.readFile(path.join(tmpDir, 'engines.json'));
+      return JSON.parse(file).engines.paths.map((p) => [p.path, p.runTime]);
+    }
+
+    it('adds what was counted before the stored hours were in', async function () {
+      const list = new Promise((resolve) => {
+        routes['GET /engines']({}, { json: resolve });
+      });
+      deltaCallback(makeDelta(MAIN, 100, ts(0)));
+      deltaCallback(makeDelta(MAIN, 100, ts(60)));
+      deltaCallback(makeDelta('propulsion.port.revolutions', 0, ts(0)));
+      read.finish();
+      assert.deepEqual(
+        (await list).engines.map((e) => [e.id, e.runTime, e.running]),
+        [
+          ['main', 560, true],
+          ['port', 0, false],
+        ],
+      );
+    });
+
+    it('still saves the stored hours when stopped before they are in', async function () {
+      deltaCallback(makeDelta(MAIN, 100, ts(0)));
+      deltaCallback(makeDelta(MAIN, 100, ts(60)));
+      app.handleMessage.resetHistory();
+      const stopped = plugin.stop();
+      read.finish();
+      await stopped;
+      assert.deepEqual(await stored(), [[MAIN, 560]]);
+      assert.equal(app.handleMessage.called, false);
+      const res = { json: sinon.stub() };
+      routes['GET /hours']({}, res);
+      assert.deepEqual(res.json.firstCall.args[0].paths, []);
+      const refused = await new Promise((resolve) => {
+        const put = {
+          status(code) {
+            resolve(code);
+            return put;
+          },
+          send() {},
+        };
+        routes['PUT /hours']({ body: { paths: [] } }, put);
+      });
+      assert.equal(refused, 503);
+    });
   });
 
   it('does not save over an unreadable file it could not keep', async function () {

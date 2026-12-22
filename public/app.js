@@ -296,7 +296,7 @@ async function resetTrip(engine) {
     // trip was, so it can be put back by hand.
     showToast(
       error.kind === 'offline'
-        ? `No answer from the server. The trip was ${duration(engine.runTimeTrip)}.`
+        ? `No answer from the server. The last known trip was ${editableHours(engine.runTimeTrip)} h.`
         : `Trip not reset. ${error.message}.`,
     );
     button.disabled = false;

@@ -16,7 +16,7 @@ module.exports = function createPlugin(app) {
   // payloads exhausting memory / disk.
   const MAX_ENGINES = 64;
   // The two leaf paths the plugin can monitor. An engine keeps its hours when the
-  // user switches between them (see findEngine).
+  // user switches between them (see parseStored).
   const MONITORED_PATH = /^propulsion\.([^.]+)\.(?:revolutions|state)$/;
   const MAX_NAME_LENGTH = 40;
   // Accrual is capped at this many sampling periods to absorb a couple of
@@ -40,6 +40,7 @@ module.exports = function createPlugin(app) {
   let unreadable = false;
   let started = false;
   let stopping = Promise.resolve(); // settles when the previous run has saved
+  let loaded = Promise.resolve(); // settles when the stored engines are in
   let writeTimer = null;
   const metaPublished = new Set();
   // path -> arrival time (ms) of its latest delta in this session.
@@ -143,17 +144,81 @@ module.exports = function createPlugin(app) {
     return name ? name.slice(0, MAX_NAME_LENGTH) : undefined;
   }
 
-  function findEngine(path) {
-    const exact = engines.paths.find((item) => item.path === path);
-    if (exact) return exact;
-    // The user switched between revolutions and state: carry the stored engine
-    // over instead of starting a second one from zero. Only an engine that has
-    // not reported under its old path in this session can be carried over.
-    const match = path.match(MONITORED_PATH);
-    if (!match) return undefined;
-    return engines.paths.find((item) => {
-      const other = item.path.match(MONITORED_PATH);
-      return other && other[1] === match[1] && !lastSeen.has(item.path);
+  // Reads the stored engines, or returns null if the content makes no sense.
+  function parseStored(content) {
+    let data;
+    try {
+      data = JSON.parse(content);
+    } catch (parseError) {
+      app.debug(`Error parsing engines.json: ${parseError.message}`);
+      return null;
+    }
+    if (!data || !data.engines || !Array.isArray(data.engines.paths)) {
+      app.debug('Invalid data structure in engines.json');
+      return null;
+    }
+    const stored = data.engines.paths
+      // Drop entries whose path doesn't match the propulsion format — an
+      // untrusted/corrupt path must not reach GET /hours or the UI.
+      .filter((p) => {
+        const ok = p && typeof p.path === 'string' && VALID_PATH.test(p.path);
+        if (!ok) {
+          app.debug(
+            `Skipping engine with invalid path: ${JSON.stringify(p && p.path)}`,
+          );
+        }
+        return ok;
+      })
+      .map((p) => ({
+        path: p.path,
+        name: sanitizeName(p.name),
+        runTime: sanitizeNumber(p.runTime, 0),
+        runTimeTrip: sanitizeNumber(p.runTimeTrip, 0),
+        running: false, // intentionally non-durable: prevents phantom time accrual across restarts
+        time: p.time || new Date().toISOString(),
+      }));
+    // The user may have switched between revolutions and state since. Carry the
+    // engine's hours over instead of starting again from zero, unless it already
+    // has an entry of its own under the path that is monitored now.
+    stored.forEach((engine) => {
+      const match = engine.path.match(MONITORED_PATH);
+      const path = match && monitorPath.replace('*', match[1]);
+      if (
+        path &&
+        MONITORED_PATH.test(path) &&
+        !stored.some((item) => item.path === path)
+      ) {
+        app.debug(`${engine.path} is now monitored as ${path}`);
+        Object.assign(engine, { path });
+      }
+    });
+    return stored;
+  }
+
+  // Adds the time one entry counted to another entry for the same engine.
+  function addCounted(engine, from, seconds, tripSeconds) {
+    Object.assign(engine, {
+      runTime: engine.runTime + seconds,
+      runTimeTrip: engine.runTimeTrip + tripSeconds,
+      running: from.running,
+      time: from.time,
+    });
+  }
+
+  // Puts the stored engines in `list`, adding what was counted since the start.
+  function mergeStored(list, stored) {
+    const live = list.paths;
+    stored.forEach((engine) => {
+      const counted = live.find((item) => item.path === engine.path);
+      if (counted) {
+        addCounted(engine, counted, counted.runTime, counted.runTimeTrip);
+      }
+    });
+    Object.assign(list, {
+      paths: [
+        ...stored,
+        ...live.filter((item) => !stored.some((e) => e.path === item.path)),
+      ],
     });
   }
 
@@ -305,55 +370,18 @@ module.exports = function createPlugin(app) {
     };
 
     started = true;
+    // This run's engines. After a stop, `engines` is a different object.
+    const list = engines;
     // A restart must not read the file before the previous run has saved it.
-    stopping
+    loaded = stopping
       .then(() => {
         unreadable = false;
         return readFile(enginesFile, 'utf-8');
       })
       .then((content) => {
-        try {
-          const data = JSON.parse(content);
-          if (data && data.engines && Array.isArray(data.engines.paths)) {
-            engines = {
-              paths: data.engines.paths
-                // Drop entries whose path doesn't match the propulsion format —
-                // an untrusted/corrupt path must not reach GET /hours or the UI.
-                .filter((p) => {
-                  const ok =
-                    typeof p.path === 'string' && VALID_PATH.test(p.path);
-                  if (!ok) {
-                    app.debug(
-                      `Skipping engine with invalid path: ${JSON.stringify(p && p.path)}`,
-                    );
-                  }
-                  return ok;
-                })
-                .map((p) => ({
-                  path: p.path,
-                  name: sanitizeName(p.name),
-                  runTime: sanitizeNumber(p.runTime, 0),
-                  runTimeTrip: sanitizeNumber(p.runTimeTrip, 0),
-                  running: false, // intentionally non-durable: prevents phantom time accrual across restarts
-                  time: p.time || new Date().toISOString(),
-                })),
-            };
-          } else {
-            app.debug('Invalid data structure in engines.json');
-            unreadable = true;
-          }
-        } catch (parseError) {
-          app.debug(`Error parsing engines.json: ${parseError.message}`);
-          unreadable = true;
-          return;
-        }
-        const numberEngines = engines.paths.length;
-        app.debug(`Number of engines: ${numberEngines}`);
-        app.debug(JSON.stringify(engines.paths));
-        engines.paths.forEach((engine) => {
-          reportData(engine);
-        });
-        updateStatus();
+        const stored = parseStored(content);
+        unreadable = !stored;
+        if (stored) mergeStored(list, stored);
       })
       .catch((error) => {
         if (error.code === 'ENOENT') {
@@ -362,7 +390,17 @@ module.exports = function createPlugin(app) {
           app.debug(`Error reading engines file: ${error.message}`);
           unreadable = true;
         }
+      })
+      .then(() => {
+        if (engines !== list) return; // stopped meanwhile
+        app.debug(`Number of engines: ${list.paths.length}`);
+        app.debug(JSON.stringify(list.paths));
+        list.paths.forEach((engine) => reportData(engine));
+        updateStatus();
       });
+    // Nothing is saved or changed until the stored hours are in.
+    writePromise = loaded;
+    lastChange = loaded;
 
     const subscription = {
       context: 'vessels.self',
@@ -395,14 +433,8 @@ module.exports = function createPlugin(app) {
               );
               return;
             }
-            let engine = findEngine(v.path);
+            let engine = engines.paths.find((item) => item.path === v.path);
             let isNew = false;
-            if (engine && engine.path !== v.path) {
-              app.debug(`${engine.path} is now monitored as ${v.path}`);
-              clearReportTimer(engine.path);
-              engine.path = v.path;
-              isNew = true; // persist and publish under the new path
-            }
             lastSeen.set(v.path, Date.now());
 
             if (!engine) {
@@ -504,9 +536,56 @@ module.exports = function createPlugin(app) {
       );
     }
 
-    // For routes that change an engine. Each waits until the one before it is
-    // saved or taken back, so two people can't undo each other's changes.
-    // `handler` returns a promise for that, or nothing if it changed nothing.
+    // Replaces the list of engines and returns a function that takes it back.
+    // Time counted in between is kept either way.
+    function replaceEngines(paths) {
+      const list = engines;
+      const before = list.paths;
+      const start = new Map(paths.map((item) => [item, { ...item }]));
+      list.paths = paths;
+      return () => {
+        const after = list.paths;
+        list.paths = [...before];
+        after.forEach((item) => {
+          const engine = before.find((old) => old.path === item.path);
+          if (engine === item) return;
+          // An engine that reported as new counted from zero.
+          const { runTime, runTimeTrip } = start.get(item) || {
+            runTime: 0,
+            runTimeTrip: 0,
+          };
+          const counted = item.runTime - runTime;
+          if (engine && (counted > 0 || !start.has(item))) {
+            addCounted(engine, item, counted, item.runTimeTrip - runTimeTrip);
+          } else if (!engine && !start.has(item)) {
+            list.paths.push(item);
+          }
+        });
+        list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
+      };
+    }
+
+    // Publishes the engines and stops the timers of those that are gone.
+    function publishEngines() {
+      const keep = new Set(engines.paths.map((engine) => engine.path));
+      Array.from(reportTimers.keys())
+        .filter((path) => !keep.has(path))
+        .forEach(clearReportTimer);
+      // Stamped with now: the values are current, while engine.time is when the
+      // engine last ran.
+      engines.paths.forEach((engine) => reportData(engine, { stampNow: true }));
+    }
+
+    // Changes wait until the one before is saved or taken back, so two people
+    // can't undo each other's changes. `run` returns a promise for that.
+    function inTurn(run) {
+      lastChange = lastChange
+        .then(run)
+        .catch((err) => app.debug(`Change failed: ${err.message}`));
+    }
+
+    // For routes that change an engine. `handler` returns a promise that settles
+    // when the change is saved, or nothing if it changed nothing.
     function changeEngine(handler) {
       const handle = withEngine(handler);
       return (req, res) => {
@@ -514,9 +593,7 @@ module.exports = function createPlugin(app) {
           res.status(403).json({ message: 'Permission denied' });
           return;
         }
-        lastChange = lastChange
-          .then(() => handle(req, res))
-          .catch((err) => app.debug(`Change failed: ${err.message}`));
+        inTurn(() => handle(req, res));
       };
     }
 
@@ -558,7 +635,8 @@ module.exports = function createPlugin(app) {
 
     const isDuration = (val) => Number.isFinite(val) && val >= 0;
 
-    access('readonly').get('/engines', (req, res) => {
+    access('readonly').get('/engines', async (req, res) => {
+      await loaded;
       const mode =
         typeof app.getSelfPath === 'function'
           ? app.getSelfPath('environment.mode.value')
@@ -638,36 +716,11 @@ module.exports = function createPlugin(app) {
     router.delete(
       '/engines/:path',
       changeEngine((engine, req, res) => {
-        const list = engines;
-        const index = list.paths.indexOf(engine);
-        list.paths = list.paths.filter((item) => item !== engine);
-        const others = list.paths.map((item) => [item, item.path]);
-        const undo = () => {
-          // Another entry may have taken over this path meanwhile: move it back.
-          others.forEach(([item, path]) => Object.assign(item, { path }));
-          // If the engine reported as new it was counting from zero: add that.
-          const again = list.paths.find((item) => item.path === engine.path);
-          if (again) {
-            list.paths = list.paths.filter((item) => item !== again);
-            Object.assign(engine, {
-              runTime: engine.runTime + again.runTime,
-              runTimeTrip: engine.runTimeTrip + again.runTimeTrip,
-              running: again.running,
-              time: again.time,
-            });
-          }
-          list.paths.splice(index, 0, engine);
-          reportData(engine, { stampNow: true });
-        };
+        const undo = replaceEngines(
+          engines.paths.filter((item) => item !== engine),
+        );
         return saveAndSend(res, undo, () => {
-          if (!engines.paths.some((item) => item.path === engine.path)) {
-            clearReportTimer(engine.path);
-          }
-          // Another entry with the same id may be the one to publish now.
-          const id = engine.path.split('.')[1];
-          engines.paths
-            .filter((item) => item.path.split('.')[1] === id)
-            .forEach((item) => reportData(item, { stampNow: true }));
+          publishEngines();
           return { removed: engine.path };
         });
       }),
@@ -699,39 +752,38 @@ module.exports = function createPlugin(app) {
         ) &&
         new Set(paths.map((p) => p.path)).size === paths.length
       ) {
-        const names = new Map(engines.paths.map((p) => [p.path, p.name]));
-        engines = {
-          paths: newEngines.paths.map((p) => ({
-            path: p.path,
-            // Clients that predate names don't send one: keep what is stored.
-            name: 'name' in p ? sanitizeName(p.name) : names.get(p.path),
-            runTime: p.runTime,
-            runTimeTrip: p.runTimeTrip,
-            running: !!p.running,
-            time:
-              typeof p.time === 'string' && !Number.isNaN(Date.parse(p.time))
-                ? p.time
-                : new Date().toISOString(),
-          })),
-        };
-        // Publish the edited values right away (SignalK would otherwise keep
-        // the old ones until the next change) and drop timers for removed
-        // engines.
-        const keep = new Set(engines.paths.map((p) => p.path));
-        Array.from(reportTimers.keys())
-          .filter((p) => !keep.has(p))
-          .forEach(clearReportTimer);
-        // Stamp with now: an edit is current data, and the time in the PUT body
-        // may be stale. engine.time itself is kept for runtime accrual.
-        engines.paths.forEach((engine) =>
-          reportData(engine, { stampNow: true }),
-        );
-        writeToPersistentStore(engines)
-          .then(() => res.status(200).send('OK'))
-          .catch((err) => {
-            app.debug(`Write error: ${err.message}`);
-            res.status(500).send('Failed to save data');
-          });
+        inTurn(() => {
+          if (!started) {
+            res.status(503).send('Plugin is stopped');
+            return undefined;
+          }
+          const names = new Map(engines.paths.map((p) => [p.path, p.name]));
+          const undo = replaceEngines(
+            paths.map((p) => ({
+              path: p.path,
+              // Clients that predate names don't send one: keep what is stored.
+              name: 'name' in p ? sanitizeName(p.name) : names.get(p.path),
+              runTime: p.runTime,
+              runTimeTrip: p.runTimeTrip,
+              running: !!p.running,
+              time:
+                typeof p.time === 'string' && !Number.isNaN(Date.parse(p.time))
+                  ? p.time
+                  : new Date().toISOString(),
+            })),
+          );
+          return writeToPersistentStore(engines, undo)
+            .then(() => {
+              publishEngines();
+              updateStatus();
+              res.status(200).send('OK');
+            })
+            .catch((err) => {
+              app.debug(`Write error: ${err.message}`);
+              scheduleDebouncedWrite(); // retry with the hours as they are now
+              res.status(500).send('Failed to save data');
+            });
+        });
       } else {
         res.status(400).send('Invalid data structure');
       }
@@ -739,6 +791,7 @@ module.exports = function createPlugin(app) {
   };
 
   plugin.stop = function stop() {
+    if (!started) return stopping; // stopped already, maybe still saving
     unsubscribes.forEach((f) => f());
     unsubscribes = [];
     clearAllReportTimers();
