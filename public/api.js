@@ -39,7 +39,9 @@ async function request(url, method = 'GET', body = undefined) {
   if (response.status === 401 || response.status === 403) {
     throw new ApiError('denied', 'Not allowed with this account');
   }
-  if (response.status === 404) throw new ApiError('missing', 'Not found');
+  if (response.status === 404) {
+    throw new ApiError('missing', 'It’s no longer there');
+  }
   if (response.status === 400) {
     throw new ApiError('invalid', 'The server didn’t accept that value');
   }

@@ -1788,6 +1788,53 @@ describe('signalk-engine-hours plugin', function () {
     }
   });
 
+  it('repairs duplicate entries and impossible times in the file', async function () {
+    const main = 'propulsion.main.revolutions';
+    const entry = { path: main, runTime: 5, runTimeTrip: 5, time: 'x' };
+    await fs.writeFile(
+      path.join(tmpDir, 'engines.json'),
+      JSON.stringify({
+        engines: { paths: [entry, { ...entry, runTime: 9 }, null] },
+      }),
+    );
+    const routes = {};
+    plugin.registerWithRouter(fakeRouter(routes));
+    plugin.start(defaultOptions);
+    const { engines } = await new Promise((resolve) => {
+      routes['GET /engines']({}, { json: resolve });
+    });
+    assert.deepEqual(
+      engines.map((e) => e.runTime),
+      [5],
+    );
+    assert.ok(Number.isFinite(Date.parse(engines[0].lastRun)));
+  });
+
+  it('answers even if something unexpected goes wrong', async function () {
+    const routes = {};
+    plugin.registerWithRouter(fakeRouter(routes));
+    plugin.start(defaultOptions);
+    deltaCallback(makeDelta('propulsion.main.revolutions', 0, ts(0)));
+    app.handleMessage.throws(new Error('unexpected'));
+    const status = await new Promise((resolve) => {
+      const res = {
+        status(code) {
+          resolve(code);
+          return res;
+        },
+        json() {},
+      };
+      routes['PUT /engines/:path/trip'](
+        {
+          params: { path: 'propulsion.main.revolutions' },
+          body: { runTime: 5 },
+        },
+        res,
+      );
+    });
+    assert.equal(status, 500);
+  });
+
   it('keeps when an engine last ran if it reports as stopped', async function () {
     const main = 'propulsion.main.revolutions';
     const time = '2026-01-05T10:00:00.000Z';

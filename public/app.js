@@ -455,7 +455,11 @@ $('remover').addEventListener('submit', async (event) => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) clearTimeout(refreshTimer);
-  else refresh();
+  else {
+    // Someone may have signed in or out in another tab.
+    accessIsStale = true;
+    refresh();
+  }
 });
 
 setUpDisplay();

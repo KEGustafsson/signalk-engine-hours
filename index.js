@@ -171,13 +171,17 @@ module.exports = function createPlugin(app) {
         }
         return ok;
       })
+      // One entry per path; the first wins, as it did when looking them up.
+      .filter((p, i, all) => all.findIndex((q) => q.path === p.path) === i)
       .map((p) => ({
         path: p.path,
         name: sanitizeName(p.name),
         runTime: sanitizeNumber(p.runTime, 0),
         runTimeTrip: sanitizeNumber(p.runTimeTrip, 0),
         running: false, // intentionally non-durable: prevents phantom time accrual across restarts
-        time: p.time || new Date().toISOString(),
+        time: Number.isFinite(Date.parse(p.time))
+          ? p.time
+          : new Date().toISOString(),
       }));
     // The user may have switched between revolutions and state since. Carry the
     // engine's hours over instead of starting again from zero, unless it already
@@ -261,7 +265,7 @@ module.exports = function createPlugin(app) {
 
   // Shown next to the plugin in the server's admin UI.
   function updateStatus() {
-    if (typeof app.setPluginStatus !== 'function') return;
+    if (!started || typeof app.setPluginStatus !== 'function') return;
     const names = engines.paths.map(
       (engine) => engine.name || engine.path.split('.')[1],
     );
@@ -602,7 +606,12 @@ module.exports = function createPlugin(app) {
           }
           return run();
         })
-        .catch((err) => app.debug(`Change failed: ${err.message}`));
+        .catch((err) => {
+          app.debug(`Change failed: ${err.message}`);
+          if (!res.headersSent) {
+            res.status(500).json({ message: 'Something went wrong' });
+          }
+        });
     }
 
     // For routes that change an engine. `handler` returns a promise that settles
@@ -641,17 +650,18 @@ module.exports = function createPlugin(app) {
     // Persists a change that was just applied. The answer matches what is
     // stored: `undo` runs if saving fails, `done` returns the reply if it works.
     function saveAndSend(res, undo, done) {
-      return writeToPersistentStore(engines, undo)
-        .then(() => {
+      return writeToPersistentStore(engines, undo).then(
+        () => {
           const reply = done();
           updateStatus();
           res.json(reply);
-        })
-        .catch((err) => {
+        },
+        (err) => {
           app.debug(`Write error: ${err.message}`);
           scheduleDebouncedWrite(); // retry with the hours as they are now
           res.status(500).json({ message: 'Failed to save data' });
-        });
+        },
+      );
     }
 
     const isDuration = (val) => Number.isFinite(val) && val >= 0;
@@ -789,17 +799,18 @@ module.exports = function createPlugin(app) {
                   : new Date().toISOString(),
             })),
           );
-          return writeToPersistentStore(engines, undo)
-            .then(() => {
+          return writeToPersistentStore(engines, undo).then(
+            () => {
               publishEngines();
               updateStatus();
               res.status(200).send('OK');
-            })
-            .catch((err) => {
+            },
+            (err) => {
               app.debug(`Write error: ${err.message}`);
               scheduleDebouncedWrite(); // retry with the hours as they are now
               res.status(500).send('Failed to save data');
-            });
+            },
+          );
         });
       } else {
         res.status(400).send('Invalid data structure');
@@ -818,6 +829,8 @@ module.exports = function createPlugin(app) {
     // A change being saved may fail and be taken back. Then try once more. Not
     // through the queue: a new run may have started, and it waits for this.
     stopped = flushWrite().catch(() => save(data));
+    // A server that doesn't wait for this must not crash on it.
+    stopped.catch((err) => app.debug(`Last save failed: ${err.message}`));
     engines = { paths: [] };
     lastSeen.clear();
     metaPublished.clear();
