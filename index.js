@@ -170,6 +170,13 @@ module.exports = function createPlugin(app) {
     return name ? name.slice(0, MAX_NAME_LENGTH) : undefined;
   }
 
+  // The latest trip reset that can still be undone, or null.
+  function loadTripReset(val) {
+    if (!val || typeof val.id !== 'string') return null;
+    if (!Number.isFinite(val.previous) || val.previous < 0) return null;
+    return { id: val.id, previous: val.previous };
+  }
+
   // Reads the stored engines, or returns null if the content makes no sense.
   function parseStored(content) {
     let data;
@@ -202,6 +209,7 @@ module.exports = function createPlugin(app) {
         name: sanitizeName(p.name),
         runTime: sanitizeNumber(p.runTime, 0),
         runTimeTrip: sanitizeNumber(p.runTimeTrip, 0),
+        tripReset: loadTripReset(p.tripReset),
         running: false, // intentionally non-durable: prevents phantom time accrual across restarts
         time: Number.isFinite(Date.parse(p.time))
           ? p.time
@@ -658,32 +666,56 @@ module.exports = function createPlugin(app) {
       });
     });
 
-    function saveTrip(engine, runTimeTrip, res) {
-      if (!isDuration(runTimeTrip)) {
-        res.status(400).json({ message: 'Send seconds >= 0' });
-        return undefined;
-      }
-      const previous = engine.runTimeTrip;
-      return saveEngine(res, engine, { runTimeTrip }, { previous });
-    }
+    const isResetId = (val) =>
+      typeof val === 'string' && val.length > 0 && val.length <= 64;
 
-    // Sets the trip counter. Everyday action, so it only needs write access.
+    // Sets the trip counter. Everyday action, so it only needs write access. With
+    // an `id` the change can be undone, even if its answer never arrived.
     access('readwrite').put(
       '/engines/:path/trip',
-      changeEngine((engine, req, res) =>
-        saveTrip(engine, req.body && req.body.runTime, res),
-      ),
+      changeEngine((engine, req, res) => {
+        const { runTime, id } = req.body || {};
+        if (!isDuration(runTime) || (id !== undefined && !isResetId(id))) {
+          res.status(400).json({ message: 'Send seconds >= 0' });
+          return undefined;
+        }
+        const last = engine.tripReset;
+        if (id && last && last.id === id) {
+          // The same request again, repeated by a browser or a proxy.
+          res.json({ previous: last.previous, engine: describeEngine(engine) });
+          return undefined;
+        }
+        const previous = engine.runTimeTrip;
+        return saveEngine(
+          res,
+          engine,
+          { runTimeTrip: runTime, tripReset: id ? { id, previous } : null },
+          { previous },
+        );
+      }),
     );
 
-    // Adds to the trip counter: undoes a reset, keeping time counted since.
+    // Undoes the trip reset with this id, keeping time counted since. Answers
+    // `undone: false` if it never happened or the trip was changed after it.
     access('readwrite').post(
-      '/engines/:path/trip',
+      '/engines/:path/trip/undo',
       changeEngine((engine, req, res) => {
-        const add = req.body && req.body.add;
-        return saveTrip(
-          engine,
-          isDuration(add) ? engine.runTimeTrip + add : undefined,
+        const id = req.body && req.body.id;
+        if (!isResetId(id)) {
+          res.status(400).json({ message: 'Send the id of the reset' });
+          return undefined;
+        }
+        const last = engine.tripReset;
+        const runTimeTrip = last && engine.runTimeTrip + last.previous;
+        if (!last || last.id !== id || !isDuration(runTimeTrip)) {
+          res.json({ undone: false, engine: describeEngine(engine) });
+          return undefined;
+        }
+        return saveEngine(
           res,
+          engine,
+          { runTimeTrip, tripReset: null },
+          { undone: true },
         );
       }),
     );
@@ -711,6 +743,7 @@ module.exports = function createPlugin(app) {
         counters.forEach((key) => {
           changes[key] = body[key];
         });
+        if (has('runTimeTrip')) changes.tripReset = null;
         return saveEngine(res, engine, changes);
       }),
     );
@@ -732,7 +765,16 @@ module.exports = function createPlugin(app) {
 
     // Original whole-list API, kept for existing integrations.
     router.get('/hours', (req, res) => {
-      res.json(engines);
+      res.json({
+        paths: engines.paths.map((engine) => ({
+          path: engine.path,
+          name: engine.name,
+          runTime: engine.runTime,
+          runTimeTrip: engine.runTimeTrip,
+          running: engine.running,
+          time: engine.time,
+        })),
+      });
     });
     router.put('/hours', (req, res) => {
       if (!mayWrite(req)) {
@@ -769,6 +811,7 @@ module.exports = function createPlugin(app) {
               edits.set(engine, {
                 runTime,
                 runTimeTrip,
+                tripReset: null,
                 ...('name' in p ? { name: sanitizeName(p.name) } : {}),
               });
             } else {

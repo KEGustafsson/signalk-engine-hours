@@ -1,9 +1,9 @@
 import {
-  addToTrip,
   getAccess,
   getEngines,
   removeEngine,
-  setTrip,
+  resetTripHours,
+  undoTripReset,
   updateEngine,
 } from './api.js';
 import {
@@ -281,33 +281,29 @@ async function refresh() {
 
 const labelOf = (engine) => cards.get(engine.path)?.parts.name.textContent;
 
-// Undoes a reset that may or may not have happened. `engine` is as it was before.
-async function restoreTrip(engine) {
-  const { engines } = await getEngines();
-  const now = engines.find((item) => item.path === engine.path);
-  // A trip only gets shorter by a reset. Adding keeps the time counted since.
-  if (!now || now.runTimeTrip < engine.runTimeTrip) {
-    await addToTrip(engine.path, engine.runTimeTrip);
-  }
-}
-
 async function resetTrip(engine) {
   if (resetting.has(engine.path)) return;
   const label = labelOf(engine);
   const button = cards.get(engine.path).parts.reset;
+  // crypto.randomUUID() needs https, which boat servers rarely have.
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  // The server knows whether this reset happened and what the trip was.
+  const undo = async () =>
+    (await undoTripReset(engine.path, id)).undone
+      ? 'Trip hours restored'
+      : 'Nothing to undo. The trip wasn’t reset, or was changed since.';
   // A second tap would find an empty trip and spoil the undo.
   resetting.add(engine.path);
   button.disabled = true;
   try {
-    const { previous } = await setTrip(engine.path, 0);
-    // Added on top of anything counted since the reset.
-    showToast(`${label} trip reset`, () => addToTrip(engine.path, previous));
+    await resetTripHours(engine.path, id);
+    showToast(`${label} trip reset`, undo);
   } catch (error) {
     if (error.kind === 'offline') {
       // It may have been reset all the same. Offer to put the trip back.
       showToast(
         `No answer from the server. ${label} trip was ${editableHours(engine.runTimeTrip)} h.`,
-        () => restoreTrip(engine),
+        undo,
         LOST_MS,
       );
     } else {
@@ -324,8 +320,7 @@ $('toast-undo').addEventListener('click', async () => {
   hideToast();
   if (!undo) return;
   try {
-    await undo();
-    showToast('Trip hours restored');
+    showToast(await undo());
   } catch (error) {
     showToast(`Couldn’t undo. ${error.message}.`);
   }

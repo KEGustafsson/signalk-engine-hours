@@ -59,10 +59,11 @@ async function request(url, method = 'GET', body = undefined) {
 const engineUrl = (path) => `${BASE}/engines/${encodeURIComponent(path)}`;
 
 export const getEngines = () => request(`${BASE}/engines`);
-export const setTrip = (path, runTime) =>
-  request(`${engineUrl(path)}/trip`, 'PUT', { runTime });
-export const addToTrip = (path, add) =>
-  request(`${engineUrl(path)}/trip`, 'POST', { add });
+// `id` names the reset, so it can be undone even if its answer gets lost.
+export const resetTripHours = (path, id) =>
+  request(`${engineUrl(path)}/trip`, 'PUT', { runTime: 0, id });
+export const undoTripReset = (path, id) =>
+  request(`${engineUrl(path)}/trip/undo`, 'POST', { id });
 export const updateEngine = (path, changes) =>
   request(engineUrl(path), 'PATCH', changes);
 export const removeEngine = (path) => request(engineUrl(path), 'DELETE');

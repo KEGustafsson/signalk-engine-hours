@@ -1269,17 +1269,108 @@ describe('signalk-engine-hours plugin', function () {
       );
     });
 
-    it('adds to the trip, so undo keeps time counted since', async function () {
-      run(MAIN, 60);
-      const trip = (method, body) =>
-        call(`${method} /engines/:path/trip`, { path: MAIN, body });
-      const { body } = await trip('PUT', { runTime: 0 });
-      deltaCallback(makeDelta(MAIN, 100, ts(90)));
-      const restored = await trip('POST', { add: body.previous });
-      assert.equal(restored.body.engine.runTimeTrip, 90);
-      assert.equal((await trip('POST', {})).status, 400);
-      assert.equal((await trip('POST', { add: -5 })).status, 400);
-      assert.equal((await trip('PUT', { add: 5 })).status, 400);
+    describe('undoing a trip reset', function () {
+      const reset = (id, runTime = 0) =>
+        call('PUT /engines/:path/trip', { path: MAIN, body: { runTime, id } });
+      const undo = (id) =>
+        call('POST /engines/:path/trip/undo', { path: MAIN, body: { id } });
+      const trip = async () => (await listed())[0].runTimeTrip;
+
+      it('keeps time counted since, even if that is more than before', async function () {
+        run(MAIN, 10);
+        await reset('a');
+        deltaCallback(makeDelta(MAIN, 100, ts(30)));
+        assert.equal(await trip(), 20);
+        const { body } = await undo('a');
+        assert.equal(body.undone, true);
+        assert.equal(body.engine.runTimeTrip, 30);
+      });
+
+      it('changes nothing the second time', async function () {
+        run(MAIN, 60);
+        await reset('a');
+        await undo('a');
+        assert.equal((await undo('a')).body.undone, false);
+        assert.equal(await trip(), 60);
+      });
+
+      it('changes nothing if that reset never arrived', async function () {
+        run(MAIN, 60);
+        assert.equal((await undo('a')).body.undone, false);
+        assert.equal(await trip(), 60);
+      });
+
+      const put = (body) =>
+        new Promise((resolve) => {
+          const res = { status: () => res, send: resolve };
+          routes['PUT /hours']({ body }, res);
+        });
+      Object.entries({
+        'another reset': () => reset('b'),
+        'a reset without an id': () => reset(undefined),
+        'an edit': () =>
+          call('PATCH /engines/:path', {
+            path: MAIN,
+            body: { runTimeTrip: 7 },
+          }),
+        'PUT /hours': () =>
+          put({ paths: [{ path: MAIN, runTime: 60, runTimeTrip: 7 }] }),
+      }).forEach(([name, change]) => {
+        it(`leaves the trip alone after ${name}`, async function () {
+          run(MAIN, 60);
+          await reset('a');
+          await change();
+          const before = await trip();
+          assert.equal((await undo('a')).body.undone, false);
+          assert.equal(await trip(), before);
+        });
+      });
+
+      it('still works after a rename and a restart', async function () {
+        run(MAIN, 60);
+        await reset('a');
+        await call('PATCH /engines/:path', { path: MAIN, body: { name: 'A' } });
+        await plugin.stop();
+        plugin.start(defaultOptions);
+        assert.equal(await trip(), 0);
+        assert.equal((await undo('a')).body.undone, true);
+        assert.equal(await trip(), 60);
+      });
+
+      it('counts a repeated request once', async function () {
+        run(MAIN, 60);
+        await reset('a');
+        const { body } = await reset('a');
+        assert.equal(body.previous, 60);
+        await undo('a');
+        assert.equal(await trip(), 60);
+      });
+
+      it('refuses values that make no sense', async function () {
+        run(MAIN, 60);
+        const results = await Promise.all([
+          reset('a', -5),
+          reset('a', null),
+          reset(''),
+          reset('x'.repeat(65)),
+          reset(5),
+          undo(undefined),
+          undo(5),
+        ]);
+        assert.deepEqual(
+          results.map(({ status }) => status),
+          results.map(() => 400),
+        );
+        assert.equal(await trip(), 60);
+      });
+
+      it('never makes a trip too long to store', async function () {
+        run(MAIN, 60);
+        await reset(undefined, 1.7e308);
+        await reset('a', 1.7e308);
+        assert.equal((await undo('a')).body.undone, false);
+        assert.equal(await trip(), 1.7e308);
+      });
     });
 
     it('takes a change back when it cannot be saved', async function () {
@@ -1583,20 +1674,6 @@ describe('signalk-engine-hours plugin', function () {
       });
     });
 
-    it('refuses a trip too long to store', async function () {
-      run(MAIN, 60);
-      await call('PUT /engines/:path/trip', {
-        path: MAIN,
-        body: { runTime: 1e308 },
-      });
-      const { status } = await call('POST /engines/:path/trip', {
-        path: MAIN,
-        body: { add: 1e308 },
-      });
-      assert.equal(status, 400);
-      assert.equal((await listed())[0].runTimeTrip, 1e308);
-    });
-
     it('applies the server access rules to every change', async function () {
       run(MAIN, 60);
       app.securityStrategy = { shouldAllowPut: sinon.stub().returns(false) };
@@ -1707,7 +1784,7 @@ describe('signalk-engine-hours plugin', function () {
       assert.deepEqual(declared, {
         'get /engines': 'readonly',
         'put /engines/:path/trip': 'readwrite',
-        'post /engines/:path/trip': 'readwrite',
+        'post /engines/:path/trip/undo': 'readwrite',
       });
     });
   });
