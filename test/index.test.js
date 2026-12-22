@@ -1299,38 +1299,25 @@ describe('signalk-engine-hours plugin', function () {
         assert.deepEqual(published(), [60, 60]);
       }
       assert.deepEqual(await listed(), before);
-
-      // Reports during a failing save: their time is kept, and the last thing
-      // published is the restored hours.
-      const reset = call('PUT /engines/:path/trip', {
-        path: MAIN,
-        body: { runTime: 0 },
-      });
-      deltaCallback(makeDelta(MAIN, 100, ts(90)));
-      assert.deepEqual(published(), [90, 30]);
-      assert.equal((await reset).status, 500);
-      assert.deepEqual(published(), [90, 90]);
-
-      const removal = call('DELETE /engines/:path', { path: MAIN });
-      deltaCallback(makeDelta(MAIN, 100, ts(100)));
-      deltaCallback(makeDelta(MAIN, 100, ts(120)));
-      assert.deepEqual(published(), [20, 20]);
-      assert.equal((await removal).status, 500);
-      assert.deepEqual(published(), [110, 110]);
-      const [engine] = await listed();
-      assert.equal(engine.name, 'A');
-      assert.equal(engine.runTime, 110);
-      assert.equal(engine.lastRun, ts(120));
       await fs.mkdir(tmpDir);
     });
 
-    it('does not let a save queued behind a failed one store the change', async function () {
-      // Load a copy of the plugin whose file writes this test controls.
-      const write = sinon.stub(fs, 'writeFile').callThrough();
-      const clock = sinon.useFakeTimers({
-        toFake: ['setTimeout', 'clearTimeout'],
-      });
-      try {
+    describe('while a save is slow and then fails', function () {
+      const wait = setTimeout;
+      let write;
+      let clock;
+      let fail;
+
+      // Loads a copy of the plugin whose file writes the test controls, and
+      // holds its first save until fail() is called.
+      beforeEach(function () {
+        clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        write = sinon.stub(fs, 'writeFile').callThrough();
+        write.onFirstCall().returns(
+          new Promise((resolve, reject) => {
+            fail = () => reject(new Error('disk full'));
+          }),
+        );
         delete require.cache[require.resolve('../index')];
         // eslint-disable-next-line global-require
         plugin = require('../index')(app);
@@ -1338,29 +1325,77 @@ describe('signalk-engine-hours plugin', function () {
         plugin.registerWithRouter(fakeRouter(routes));
         plugin.start(defaultOptions);
         run(MAIN, 60);
+      });
 
-        let fail;
-        write.onFirstCall().returns(
-          new Promise((resolve, reject) => {
-            fail = () => reject(new Error('disk full'));
-          }),
+      afterEach(function () {
+        clock.restore();
+        write.restore();
+        delete require.cache[require.resolve('../index')];
+      });
+
+      const settle = () =>
+        new Promise((r) => {
+          wait(r, 50);
+        });
+
+      const published = () =>
+        app.handleMessage.lastCall.args[1].updates[0].values.map(
+          (v) => v.value,
         );
+
+      async function stored() {
+        await settle();
+        const file = await fs.readFile(path.join(tmpDir, 'engines.json'));
+        const [engine] = JSON.parse(file).engines.paths;
+        return [engine.runTime, engine.runTimeTrip];
+      }
+
+      it('keeps time counted meanwhile and never stores the change', async function () {
         const reset = call('PUT /engines/:path/trip', {
           path: MAIN,
           body: { runTime: 0 },
         });
+        await settle();
         deltaCallback(makeDelta(MAIN, 100, ts(90)));
+        assert.deepEqual(published(), [90, 30]);
         clock.tick(5000); // the report's own save now waits behind the first
         fail();
         assert.equal((await reset).status, 500);
-        await plugin.stop();
-        const file = await fs.readFile(path.join(tmpDir, 'engines.json'));
-        assert.equal(JSON.parse(file).engines.paths[0].runTimeTrip, 90);
-      } finally {
-        clock.restore();
-        write.restore();
-        delete require.cache[require.resolve('../index')];
-      }
+        assert.deepEqual(published(), [90, 90]);
+        // The retry hasn't run (its timer is faked): this is the queued save.
+        assert.deepEqual(await stored(), [90, 90]);
+        assert.equal(write.callCount, 2);
+      });
+
+      it('adds what a removed engine counted from zero', async function () {
+        const removal = call('DELETE /engines/:path', { path: MAIN });
+        await settle();
+        deltaCallback(makeDelta(MAIN, 100, ts(100)));
+        deltaCallback(makeDelta(MAIN, 100, ts(120)));
+        assert.deepEqual(published(), [20, 20]);
+        fail();
+        assert.equal((await removal).status, 500);
+        assert.deepEqual(published(), [80, 80]);
+        const [engine] = await listed();
+        assert.equal(engine.runTime, 80);
+        assert.equal(engine.lastRun, ts(120));
+      });
+
+      it('makes the next change wait, so undoing cannot distort it', async function () {
+        const reset = call('PUT /engines/:path/trip', {
+          path: MAIN,
+          body: { runTime: 0 },
+        });
+        const edit = call('PATCH /engines/:path', {
+          path: MAIN,
+          body: { runTimeTrip: 500 },
+        });
+        await settle();
+        fail();
+        assert.equal((await reset).status, 500);
+        assert.equal((await edit).body.engine.runTimeTrip, 500);
+        assert.deepEqual(await stored(), [60, 500]);
+      });
     });
 
     it('changes only the fields sent, keeping hours accrued meanwhile', async function () {

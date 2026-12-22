@@ -34,6 +34,7 @@ module.exports = function createPlugin(app) {
   let unsubscribes = [];
   let enginesFile;
   let writePromise = Promise.resolve();
+  let lastChange = Promise.resolve(); // settles when the latest change is saved
   let writeDirty = false;
   let writeTimer = null;
   const metaPublished = new Set();
@@ -59,21 +60,29 @@ module.exports = function createPlugin(app) {
     reportTimers.clear();
   }
 
-  function writeToPersistentStore(data) {
+  // Saves queue up and run one at a time. Each writes the hours as they are when
+  // it runs, and `undo` takes a change back before the next one runs, so a change
+  // that failed to save is never written later.
+  function writeToPersistentStore(data, undo = () => {}) {
     // A write of the latest state supersedes any pending debounced write.
     if (writeTimer) {
       clearTimeout(writeTimer);
       writeTimer = null;
     }
     writeDirty = false;
-    const snapshot = JSON.stringify({ engines: data });
     const tmpFile = `${enginesFile}.tmp`;
     writePromise = writePromise
       // Keep the chain alive after a failed write, but don't swallow silently —
       // the failing caller logs its own error; this surfaces stale ones too.
       .catch((err) => app.debug(`Previous write failed: ${err.message}`))
-      .then(() => writeFile(tmpFile, snapshot, 'utf-8'))
-      .then(() => rename(tmpFile, enginesFile));
+      .then(() =>
+        writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8'),
+      )
+      .then(() => rename(tmpFile, enginesFile))
+      .catch((err) => {
+        undo();
+        throw err;
+      });
     return writePromise;
   }
 
@@ -457,9 +466,21 @@ module.exports = function createPlugin(app) {
         );
         if (!engine) {
           res.status(404).json({ message: 'Engine not found' });
-          return;
+          return undefined;
         }
-        handler(engine, req, res);
+        return handler(engine, req, res);
+      };
+    }
+
+    // For routes that change an engine. Each waits until the one before it is
+    // saved or taken back, so two people can't undo each other's changes.
+    // `handler` returns a promise for that, or nothing if it changed nothing.
+    function changeEngine(handler) {
+      const handle = withEngine(handler);
+      return (req, res) => {
+        lastChange = lastChange
+          .then(() => handle(req, res))
+          .catch((err) => app.debug(`Change failed: ${err.message}`));
       };
     }
 
@@ -486,7 +507,7 @@ module.exports = function createPlugin(app) {
     // Persists a change that was just applied. The answer matches what is
     // stored: `undo` runs if saving fails, `done` returns the reply if it works.
     function saveAndSend(res, undo, done) {
-      writeToPersistentStore(engines)
+      return writeToPersistentStore(engines, undo)
         .then(() => {
           const reply = done();
           updateStatus();
@@ -494,10 +515,7 @@ module.exports = function createPlugin(app) {
         })
         .catch((err) => {
           app.debug(`Write error: ${err.message}`);
-          undo();
-          // A save queued meanwhile still holds the change: store what is true
-          // now after it. This also retries.
-          scheduleDebouncedWrite();
+          scheduleDebouncedWrite(); // retry with the hours as they are now
           res.status(500).json({ message: 'Failed to save data' });
         });
     }
@@ -523,7 +541,7 @@ module.exports = function createPlugin(app) {
     // needs write access.
     access('readwrite').put(
       '/engines/:path/trip',
-      withEngine((engine, req, res) => {
+      changeEngine((engine, req, res) => {
         const { runTime, add } = req.body || {};
         const value = runTime === undefined ? add : runTime;
         if (
@@ -533,13 +551,13 @@ module.exports = function createPlugin(app) {
           res
             .status(400)
             .json({ message: 'Send either runTime or add, in seconds >= 0' });
-          return;
+          return undefined;
         }
         const previous = engine.runTimeTrip;
         const undo = applyChanges(engine, {
           runTimeTrip: runTime === undefined ? previous + add : runTime,
         });
-        saveAndSend(res, undo, () => {
+        return saveAndSend(res, undo, () => {
           reportData(engine, { stampNow: true });
           return { previous, engine: describeEngine(engine) };
         });
@@ -550,7 +568,7 @@ module.exports = function createPlugin(app) {
     // that accrued on other counters or engines in the meantime.
     router.patch(
       '/engines/:path',
-      withEngine((engine, req, res) => {
+      changeEngine((engine, req, res) => {
         const body = req.body || {};
         const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
         const counters = ['runTime', 'runTimeTrip'].filter(has);
@@ -562,14 +580,14 @@ module.exports = function createPlugin(app) {
           !counters.every((key) => isDuration(body[key]))
         ) {
           res.status(400).json({ message: 'Invalid engine data' });
-          return;
+          return undefined;
         }
         const changes = {};
         if (has('name')) changes.name = sanitizeName(body.name);
         counters.forEach((key) => {
           changes[key] = body[key];
         });
-        saveAndSend(res, applyChanges(engine, changes), () => {
+        return saveAndSend(res, applyChanges(engine, changes), () => {
           if (counters.length) reportData(engine, { stampNow: true });
           return { engine: describeEngine(engine) };
         });
@@ -578,14 +596,15 @@ module.exports = function createPlugin(app) {
 
     router.delete(
       '/engines/:path',
-      withEngine((engine, req, res) => {
-        const index = engines.paths.indexOf(engine);
-        engines.paths = engines.paths.filter((item) => item !== engine);
+      changeEngine((engine, req, res) => {
+        const list = engines;
+        const index = list.paths.indexOf(engine);
+        list.paths = list.paths.filter((item) => item !== engine);
         const undo = () => {
           // If it reported again meanwhile it was counting from zero: add that.
-          const again = engines.paths.find((item) => item.path === engine.path);
+          const again = list.paths.find((item) => item.path === engine.path);
           if (again) {
-            engines.paths = engines.paths.filter((item) => item !== again);
+            list.paths = list.paths.filter((item) => item !== again);
             Object.assign(engine, {
               runTime: engine.runTime + again.runTime,
               runTimeTrip: engine.runTimeTrip + again.runTimeTrip,
@@ -593,10 +612,10 @@ module.exports = function createPlugin(app) {
               time: again.time,
             });
           }
-          engines.paths.splice(index, 0, engine);
+          list.paths.splice(index, 0, engine);
           reportData(engine, { stampNow: true });
         };
-        saveAndSend(res, undo, () => {
+        return saveAndSend(res, undo, () => {
           if (!engines.paths.some((item) => item.path === engine.path)) {
             clearReportTimer(engine.path);
           }
