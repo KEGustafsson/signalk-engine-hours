@@ -1,7 +1,20 @@
-const { randomBytes } = require('crypto');
 const { readFile, writeFile, rename } = require('fs/promises');
 const { join } = require('path');
 const { version } = require('./package.json');
+const { dayOf } = require('./lib/dates');
+const {
+  MAX_SERVICES,
+  cleanName,
+  createId,
+  describeService,
+  loadServices,
+  UNDO_MS,
+  newId,
+  newInterval,
+  parseDefinition,
+  parseDone,
+  shiftServices,
+} = require('./lib/service');
 
 module.exports = function createPlugin(app) {
   const plugin = {};
@@ -19,9 +32,8 @@ module.exports = function createPlugin(app) {
   // The two leaf paths the plugin can monitor. An engine keeps its hours when the
   // user switches between them (see parseStored).
   const MONITORED_PATH = /^propulsion\.([^.]+)\.(?:revolutions|state)$/;
-  const MAX_NAME_LENGTH = 40;
-  // How long a trip reset can be undone.
-  const UNDO_MS = 24 * 3600 * 1000;
+  // Reminders can also fall due by date, so look again while nothing runs.
+  const SERVICE_CHECK_MS = 3600 * 1000;
   // Accrual is capped at this many sampling periods to absorb a couple of
   // missed updates without counting a long data gap / forward clock jump as
   // continuous runtime.
@@ -55,6 +67,12 @@ module.exports = function createPlugin(app) {
   const unsaved = new WeakSet();
   // path -> arrival time (ms) of its latest delta in this session.
   const lastSeen = new Map();
+  // notification path -> message shown there now, so only changes are sent. Kept
+  // while the plugin is stopped, because the server keeps showing them.
+  const notified = new Map();
+  // Lists with a change that is being saved, and applied after that.
+  const changing = new WeakSet();
+  let serviceTimer = null;
   let staleAfterMs = 0;
   let monitorPath = '';
   // path -> timer re-publishing that engine's values if nothing else has
@@ -151,16 +169,6 @@ module.exports = function createPlugin(app) {
     return isDuration(val) ? val : fallback;
   }
 
-  // Returns a trimmed display name, or undefined for "no custom name".
-  function sanitizeName(val) {
-    if (typeof val !== 'string') return undefined;
-    // eslint-disable-next-line no-control-regex
-    const name = val.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
-    return name ? name.slice(0, MAX_NAME_LENGTH) : undefined;
-  }
-
-  const newId = () => randomBytes(8).toString('hex');
-
   // Every trip has an id. A reset names the trip it ends, so a late or repeated
   // request can't end a newer one. Anything else that sets the trip counter
   // starts a new trip too.
@@ -184,6 +192,13 @@ module.exports = function createPlugin(app) {
       trip.lastTrip = { id, runTime, endedAt };
     }
     return trip;
+  }
+
+  function loadRemoved(item) {
+    if (!item) return null;
+    const { removalId, revision, removedAt } = item;
+    const [service] = loadServices([item.service]);
+    return service ? { removalId, service, revision, removedAt } : null;
   }
 
   // Reads the stored engines, and whether the file is to be saved again to name
@@ -218,7 +233,7 @@ module.exports = function createPlugin(app) {
       .filter((p, i, all) => all.findIndex((q) => q.path === p.path) === i)
       .map((p) => ({
         path: p.path,
-        name: sanitizeName(p.name),
+        name: cleanName(p.name),
         runTime: sanitizeNumber(p.runTime, 0),
         ...loadTrip(p),
         revision: typeof p.revision === 'string' ? p.revision : newId(),
@@ -226,6 +241,10 @@ module.exports = function createPlugin(app) {
         time: Number.isFinite(Date.parse(p.time))
           ? p.time
           : new Date().toISOString(),
+        services: loadServices(p.services),
+        removed: loadRemoved(p.removed),
+        // Below zero after a correction to less than what was counted.
+        startTotal: Number.isFinite(p.startTotal) ? p.startTotal : undefined,
       }));
     // Only after switching: an engine that was removed must stay removed. Files
     // from before 1.8 don't say what was monitored, so nothing is known to have
@@ -268,6 +287,8 @@ module.exports = function createPlugin(app) {
     stored.forEach((engine) => {
       const counted = live.find((item) => item.path === engine.path);
       if (counted) {
+        const { startTotal = engine.runTime } = engine;
+        Object.assign(engine, { startTotal });
         addCounted(engine, counted, counted.runTime, counted.runTimeTrip);
       }
     });
@@ -288,6 +309,7 @@ module.exports = function createPlugin(app) {
       revision: newId(),
       running: false,
       time: new Date().toISOString(),
+      services: [],
     };
   }
 
@@ -310,8 +332,13 @@ module.exports = function createPlugin(app) {
           next[key] += engine[key] - start.get(engine)[key];
         }
       });
+      // A corrected total leaves what was counted since the start as it is.
+      if (next.startTotal !== undefined) {
+        next.startTotal += next.runTime - engine.runTime;
+      }
       return next;
     };
+    changing.add(list);
     return queueSave(async () => {
       await save({ ...list, paths: arrange(list.paths).map(edited) });
       edits.forEach((values, engine) => Object.assign(engine, edited(engine)));
@@ -330,6 +357,10 @@ module.exports = function createPlugin(app) {
         if (engines === list) scheduleDebouncedWrite();
         else unsaved.add(list);
       });
+    }).finally(() => {
+      changing.delete(list);
+      // eslint-disable-next-line no-use-before-define -- they call each other
+      if (engines === list) checkAllServices();
     });
   }
 
@@ -357,7 +388,18 @@ module.exports = function createPlugin(app) {
 
   const isRecent = (iso) => Date.now() - Date.parse(iso) < UNDO_MS;
 
+  // The reminder that can be put back: the last one removed, for a day, as long as
+  // nobody has edited the engine since. A new total would have moved it.
+  function restorable({ removed, revision }) {
+    return removed &&
+      removed.revision === revision &&
+      isRecent(removed.removedAt)
+      ? removed.service
+      : null;
+  }
+
   function describeEngine(engine) {
+    const removed = restorable(engine);
     return {
       path: engine.path,
       id: engine.path.split('.')[1],
@@ -371,9 +413,142 @@ module.exports = function createPlugin(app) {
           ? { id: engine.lastTrip.id, runTime: engine.lastTrip.runTime }
           : null,
       revision: engine.revision,
+      // False for the second entry of an engine that is stored twice.
+      publishes: isPublisher(engine),
       running: isRunning(engine),
       lastRun: engine.runTime > 0 ? engine.time : null,
+      removedService: removed && {
+        id: removed.id,
+        name: removed.name,
+        removalId: engine.removed.removalId,
+      },
+      services: engine.services.map((service) =>
+        describeService(service, engine.runTime, Date.now()),
+      ),
     };
+  }
+
+  // Publishes a reminder as a Signal K notification when it changes, so every app
+  // and plugin on the boat can show it.
+  function notify(path, state, message) {
+    if (notified.get(path) === message) return;
+    const levels = { ok: 'normal', soon: 'alert', due: 'warn' };
+    app.handleMessage(plugin.id, {
+      context: `vessels.${app.selfId}`,
+      updates: [
+        {
+          source: { label: plugin.id },
+          timestamp: new Date().toISOString(),
+          values: [
+            {
+              path,
+              value: {
+                state: levels[state],
+                method: state === 'ok' ? [] : ['visual'],
+                message,
+              },
+            },
+          ],
+        },
+      ],
+    });
+    notified.set(path, message);
+  }
+
+  const notificationPath = (engine, id) =>
+    `notifications.propulsion.${engine.path.split('.')[1]}.service.${id}`;
+
+  function checkServices(engine) {
+    if (!ready || !isPublisher(engine)) return;
+    const id = engine.path.split('.')[1];
+    const engineName = engine.name || id[0].toUpperCase() + id.slice(1);
+    const messages = {
+      ok: 'is up to date',
+      soon: 'is due soon',
+      due: 'is due',
+    };
+    try {
+      engine.services.forEach((service) => {
+        const { state } = describeService(service, engine.runTime, Date.now());
+        notify(
+          notificationPath(engine, service.id),
+          state,
+          `${service.name} ${messages[state]} (${engineName})`,
+        );
+      });
+    } catch (err) {
+      app.debug(`Notifying failed: ${err.message}`);
+      // eslint-disable-next-line no-use-before-define -- they call each other
+      armReportTimer(engine.path, RETRY_MS);
+    }
+  }
+
+  // An engine can be stored twice, by its revolutions and by its state. Its
+  // reminders belong to the entry that is sent to Signal K. This moves them there
+  // after another entry has taken over, and returns whether it moved any. They
+  // are saved together with the hours, so they can't be half moved. Until
+  // an entry has taken over, `startTotal` is its total before it counted anything.
+  function settleReminders() {
+    let moved = false;
+    engines.paths.forEach((from) => {
+      const removed = restorable(from);
+      if (isPublisher(from) || !(from.services.length || removed)) return;
+      const id = from.path.split('.')[1];
+      const to = engines.paths.find(
+        (item) => item.path.split('.')[1] === id && isPublisher(item),
+      );
+      if (to.services.length) return;
+      // The hours left stay the same, less what it has run since it took over.
+      const { startTotal = to.runTime } = to;
+      const move = (services) =>
+        shiftServices(services, startTotal - from.runTime);
+      const revision = newId();
+      Object.assign(to, {
+        services: move(from.services),
+        revision,
+        removed: removed && {
+          removalId: from.removed.removalId,
+          service: move([removed])[0],
+          revision,
+          removedAt: from.removed.removedAt,
+        },
+      });
+      Object.assign(from, { services: [], revision: newId(), removed: null });
+      moved = true;
+    });
+    engines.paths
+      .filter(isPublisher)
+      .forEach((engine) => Object.assign(engine, { startTotal: undefined }));
+    return moved;
+  }
+
+  // Updates every reminder's notification and clears those of removed ones.
+  function checkAllServices() {
+    if (!ready) return; // done at the end of loading
+    // A change that is applied later may still give reminders to the old entry.
+    // saveChange() comes back here.
+    if (changing.has(engines)) return;
+    if (settleReminders()) scheduleDebouncedWrite();
+    engines.paths.forEach(checkServices);
+    const current = new Set(
+      engines.paths
+        .filter(isPublisher)
+        .flatMap((engine) =>
+          engine.services.map((service) =>
+            notificationPath(engine, service.id),
+          ),
+        ),
+    );
+    Array.from(notified.keys())
+      .filter((path) => !current.has(path))
+      .forEach((path) => {
+        try {
+          notify(path, 'ok', 'Service reminder removed');
+          notified.delete(path);
+        } catch (err) {
+          app.debug(`Notifying failed: ${err.message}`); // tried again hourly
+        }
+      });
   }
 
   // Shown next to the plugin in the server's admin UI.
@@ -418,6 +593,7 @@ module.exports = function createPlugin(app) {
       if (engine) {
         app.debug(`periodic report: ${path}`);
         reportData(engine, { stampNow: true });
+        checkServices(engine);
       }
     }, delay);
     if (typeof timer.unref === 'function') timer.unref();
@@ -541,6 +717,14 @@ module.exports = function createPlugin(app) {
         // Stamped with now, like every re-send. The hours may have been edited
         // while the plugin was restarting.
         list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
+        outdated = settleReminders() || outdated;
+        // In case the server still shows a reminder that was just removed.
+        list.paths
+          .filter((engine) => engine.removed)
+          .map((engine) => notificationPath(engine, engine.removed.service.id))
+          .filter((path) => !notified.has(path))
+          .forEach((path) => notified.set(path, ''));
+        checkAllServices();
         updateStatus();
       })
       // Also if stopped meanwhile: the next run may monitor the other path.
@@ -565,6 +749,8 @@ module.exports = function createPlugin(app) {
     };
 
     updateStatus();
+    serviceTimer = setInterval(checkAllServices, SERVICE_CHECK_MS);
+    if (typeof serviceTimer.unref === 'function') serviceTimer.unref();
 
     app.subscriptionmanager.subscribe(
       subscription,
@@ -593,6 +779,7 @@ module.exports = function createPlugin(app) {
               app.debug('new engine');
               isNew = true;
               engine = newEngine(v.path);
+              engine.startTotal = 0;
               engines.paths.push(engine);
             }
 
@@ -638,8 +825,12 @@ module.exports = function createPlugin(app) {
               app.debug('saving');
               scheduleDebouncedWrite();
               reportData(engine);
+              checkServices(engine);
             }
-            if (isNew) updateStatus();
+            if (isNew) {
+              updateStatus();
+              checkAllServices();
+            }
           });
         });
       },
@@ -692,6 +883,7 @@ module.exports = function createPlugin(app) {
       // Stamped with now: the values are current, while engine.time is when the
       // engine last ran.
       engines.paths.forEach((engine) => reportData(engine, { stampNow: true }));
+      checkAllServices();
     }
 
     // Changes run one at a time: each starts from what the one before left.
@@ -750,6 +942,7 @@ module.exports = function createPlugin(app) {
         saveChange(new Map([[engine, values]])),
         () => {
           reportData(engine, { stampNow: true });
+          checkAllServices();
           res.json({ ...reply, engine: describeEngine(engine) });
         },
         () => res.status(500).json({ message: 'Failed to save data' }),
@@ -779,65 +972,84 @@ module.exports = function createPlugin(app) {
         monitorPath,
         updateRate: staleAfterMs / MAX_STEP_PERIODS / 1000,
         mode: mode === 'day' || mode === 'night' ? mode : null,
+        today: dayOf(new Date()),
         engines: engines.paths.map(describeEngine),
       });
     };
     access('readonly').get('/engines', whenLoaded(listEngines));
 
-    // For the two everyday trip actions, which only need write access. Both name
-    // the trip that a reset ends.
-    function changeTrip(handler) {
-      return changeEngine((engine, req, res) => {
-        const id = req.body && req.body.tripId;
-        if (typeof id !== 'string' || !id) {
-          res.status(400).json({ message: 'Send the tripId' });
-          return undefined;
-        }
-        const last = engine.lastTrip;
-        const ended = last && last.id === id ? last : null;
-        return handler(engine, id, ended, res);
-      });
-    }
+    // The everyday actions, which only need write access: end a trip or a service
+    // interval, or take that back. Requests name what they end by its id, so one
+    // that is late or repeated never touches what came after. `find` returns
+    //   current   id of the running trip or interval
+    //   last      the one that ended before it, if that can be taken back
+    //   end       returns the engine's values once the current one has ended
+    //   takeBack  returns its values with the last one back, or null if too late
+    function addEndRoutes(route, action, idName, find) {
+      const handle = (handler) =>
+        changeEngine((engine, req, res) => {
+          const id = req.body && req.body[idName];
+          if (typeof id !== 'string' || !id) {
+            res.status(400).json({ message: `Send the ${idName}` });
+            return undefined;
+          }
+          const period = find(engine, req);
+          if (!period) {
+            res.status(404).json({ message: 'Reminder not found' });
+            return undefined;
+          }
+          const ended = !!period.last && period.last.id === id;
+          return handler({ engine, period, ended, id, res });
+        });
 
-    // Ends this trip and starts a new one from zero.
-    access('readwrite').post(
-      '/engines/:path/trip/reset',
-      changeTrip((engine, id, ended, res) => {
-        if (ended) {
-          // The same request again, repeated by a person, a browser or a proxy.
-          reportData(engine, { stampNow: true });
-          res.json({ engine: describeEngine(engine) });
-          return undefined;
-        }
-        if (engine.tripId !== id) {
-          res.status(409).json({ message: 'The trip has changed' });
-          return undefined;
-        }
-        return saveEngine(
-          res,
-          engine,
-          newTrip(0, {
-            id,
-            runTime: engine.runTimeTrip,
-            endedAt: new Date().toISOString(),
-          }),
-        );
-      }),
-    );
+      access('readwrite').post(
+        `${route}/${action}`,
+        handle(({ engine, period, ended, id, res }) => {
+          if (ended) {
+            // The same request again, repeated by a person, browser or proxy.
+            reportData(engine, { stampNow: true });
+            checkServices(engine);
+            res.json({ engine: describeEngine(engine) });
+            return undefined;
+          }
+          if (period.current !== id) {
+            res.status(409).json({ message: 'It has changed meanwhile' });
+            return undefined;
+          }
+          return saveEngine(res, engine, period.end());
+        }),
+      );
 
-    // Takes back the reset of this trip, keeping time counted since. Answers
-    // `undone: false` if there is nothing to take back.
-    access('readwrite').post(
-      '/engines/:path/trip/undo',
-      changeTrip((engine, id, ended, res) => {
-        const runTimeTrip = ended && engine.runTimeTrip + ended.runTime;
-        if (!ended || !isRecent(ended.endedAt) || !isDuration(runTimeTrip)) {
+      // Answers `undone: false` if there is nothing to take back.
+      access('readwrite').post(
+        `${route}/undo`,
+        handle(({ engine, period, ended, res }) => {
+          const values = ended ? period.takeBack() : null;
+          if (values) return saveEngine(res, engine, values, { undone: true });
           res.json({ undone: false, engine: describeEngine(engine) });
           return undefined;
-        }
-        return saveEngine(res, engine, newTrip(runTimeTrip), { undone: true });
-      }),
-    );
+        }),
+      );
+    }
+
+    addEndRoutes('/engines/:path/trip', 'reset', 'tripId', (engine) => ({
+      current: engine.tripId,
+      last: engine.lastTrip,
+      end: () =>
+        newTrip(0, {
+          id: engine.tripId,
+          runTime: engine.runTimeTrip,
+          endedAt: new Date().toISOString(),
+        }),
+      // Time counted since the reset stays.
+      takeBack: () => {
+        const { runTime, endedAt } = engine.lastTrip;
+        const runTimeTrip = engine.runTimeTrip + runTime;
+        return isRecent(endedAt) && isDuration(runTimeTrip)
+          ? newTrip(runTimeTrip)
+          : null;
+      },
+    }));
 
     // For edits by administrators. Each one names the revision of the engine that
     // the person was looking at. It is refused if somebody has edited the engine
@@ -881,7 +1093,13 @@ module.exports = function createPlugin(app) {
           return undefined;
         }
         const changes = { revision: newId() };
-        if (has('name')) changes.name = sanitizeName(body.name);
+        if (has('name')) changes.name = cleanName(body.name);
+        if (has('runTime')) {
+          changes.services = shiftServices(
+            engine.services,
+            body.runTime - engine.runTime,
+          );
+        }
         if (has('runTime')) changes.runTime = body.runTime;
         if (has('runTimeTrip')) {
           Object.assign(changes, newTrip(body.runTimeTrip));
@@ -904,6 +1122,154 @@ module.exports = function createPlugin(app) {
           () => res.status(500).json({ message: 'Failed to save data' }),
         );
       }),
+    );
+
+    /* Service reminders */
+
+    function withService(handler) {
+      return changeRevision((engine, req, res) => {
+        const service = engine.services.find(
+          (item) => item.id === req.params.service,
+        );
+        if (!service) {
+          res.status(404).json({ message: 'Reminder not found' });
+          return undefined;
+        }
+        return handler(service, engine, req, res);
+      });
+    }
+
+    function invalidService(res) {
+      res.status(400).json({ message: 'Invalid service reminder' });
+    }
+
+    // For adding reminders, which only the entry sent to Signal K can have.
+    const changeReminders = (handler) =>
+      changeRevision((engine, req, res) => {
+        if (isPublisher(engine)) return handler(engine, req, res);
+        res.status(409).json({ message: 'Its other entry has the reminders' });
+        return undefined;
+      });
+
+    const replaceService = (engine, service, changes) =>
+      engine.services.map((item) =>
+        item === service ? { ...service, ...changes } : item,
+      );
+
+    router.post(
+      '/engines/:path/services',
+      changeReminders((engine, req, res) => {
+        const definition = parseDefinition(req.body);
+        const done = parseDone(req.body && req.body.done, engine, Date.now());
+        if (!definition || !done || engine.services.length >= MAX_SERVICES) {
+          invalidService(res);
+          return undefined;
+        }
+        const id = createId(definition.name, engine.services);
+        const services = [
+          ...engine.services,
+          { id, ...definition, ...newInterval(done) },
+        ];
+        return saveEngine(res, engine, { services, revision: newId() }, { id });
+      }),
+    );
+
+    // Changes a reminder and, with `done`, when it was last done.
+    router.put(
+      '/engines/:path/services/:service',
+      withService((service, engine, req, res) => {
+        const definition = parseDefinition(req.body);
+        const moved = !!definition && !!req.body.done;
+        const done = moved
+          ? parseDone(req.body.done, engine, Date.now())
+          : null;
+        if (!definition || (moved && !done)) {
+          invalidService(res);
+          return undefined;
+        }
+        // Marking a job done is no edit, so the revision doesn't tell.
+        if (moved && req.body.doneId !== service.doneId) {
+          res.status(409).json({ message: 'It has changed meanwhile' });
+          return undefined;
+        }
+        return saveEngine(res, engine, {
+          revision: newId(),
+          services: replaceService(engine, service, {
+            ...definition,
+            ...(done ? newInterval(done) : {}),
+          }),
+        });
+      }),
+    );
+
+    router.delete(
+      '/engines/:path/services/:service',
+      withService((service, engine, req, res) => {
+        const services = engine.services.filter((item) => item !== service);
+        const revision = newId();
+        const removedAt = new Date().toISOString();
+        const removalId = newId();
+        const removed = { removalId, service, revision, removedAt };
+        return saveEngine(
+          res,
+          engine,
+          { services, revision, removed },
+          { removalId },
+        );
+      }),
+    );
+
+    // Puts back the reminder that was just removed, as it was.
+    router.post(
+      '/engines/:path/services/:service/restore',
+      changeReminders((engine, req, res) => {
+        const service = restorable(engine);
+        if (!service || service.id !== req.params.service) {
+          res.status(404).json({ message: 'Nothing to put back' });
+          return undefined;
+        }
+        const services = [...engine.services, service];
+        return saveEngine(res, engine, { services, revision: newId() });
+      }),
+    );
+
+    // Marks a job as done now, at the engine's current hours.
+    addEndRoutes(
+      '/engines/:path/services/:service',
+      'done',
+      'doneId',
+      (engine, req) => {
+        const service = engine.services.find(
+          (item) => item.id === req.params.service,
+        );
+        if (!service) return null;
+        const { doneId, doneRunTime, doneOn, lastDone } = service;
+        const set = (interval) => ({
+          services: replaceService(engine, service, interval),
+        });
+        return {
+          current: doneId,
+          last: lastDone,
+          end: () =>
+            set(
+              newInterval(parseDone({}, engine, Date.now()), {
+                id: doneId,
+                doneRunTime,
+                doneOn,
+                endedAt: new Date().toISOString(),
+              }),
+            ),
+          takeBack: () =>
+            isRecent(lastDone.endedAt)
+              ? set(
+                  newInterval({
+                    doneRunTime: lastDone.doneRunTime,
+                    doneOn: lastDone.doneOn,
+                  }),
+                )
+              : null,
+        };
+      },
     );
 
     // Original whole-list API, kept for existing integrations. PUT replaces the list
@@ -946,6 +1312,17 @@ module.exports = function createPlugin(app) {
         inTurn(res, () => {
           const run = engines;
           const before = [...run.paths];
+          // The list doesn't show reminders, so leaving an engine out of it can't
+          // mean to remove them.
+          const kept = before.filter(
+            (item) =>
+              item.services.length > 0 &&
+              !paths.some((p) => p.path === item.path),
+          );
+          if (paths.length + kept.length > MAX_ENGINES) {
+            res.status(400).send('Too many engines');
+            return undefined;
+          }
           const edits = new Map();
           const added = [];
           paths.forEach((p) => {
@@ -961,12 +1338,16 @@ module.exports = function createPlugin(app) {
                   ? {}
                   : newTrip(runTimeTrip)),
                 revision: newId(),
-                ...('name' in p ? { name: sanitizeName(p.name) } : {}),
+                services: shiftServices(
+                  engine.services,
+                  runTime - engine.runTime,
+                ),
+                ...('name' in p ? { name: cleanName(p.name) } : {}),
               });
             } else {
               added.push({
                 path: p.path,
-                name: sanitizeName(p.name),
+                name: cleanName(p.name),
                 runTime,
                 ...newTrip(runTimeTrip),
                 revision: newId(),
@@ -974,6 +1355,7 @@ module.exports = function createPlugin(app) {
                 time: Number.isFinite(Date.parse(p.time))
                   ? p.time
                   : new Date().toISOString(),
+                services: [],
               });
             }
           });
@@ -986,15 +1368,17 @@ module.exports = function createPlugin(app) {
               list,
               added.map((item) => ({ ...item })),
             );
-            const kept = [
-              ...before.filter((item) => edits.has(item)),
+            const all = [
+              ...before.filter(
+                (item) => edits.has(item) || kept.includes(item),
+              ),
               ...list.paths,
             ];
-            // In the order sent, then the ones first seen meanwhile.
+            // In the order sent, then the others.
             const order = new Map(paths.map((p, index) => [p.path, index]));
             const rank = ({ path }) =>
               order.has(path) ? order.get(path) : paths.length;
-            return kept.sort((a, b) => rank(a) - rank(b));
+            return all.sort((a, b) => rank(a) - rank(b));
           };
           return answerWhenSaved(
             saveChange(edits, arrange),
@@ -1016,6 +1400,10 @@ module.exports = function createPlugin(app) {
     unsubscribes.forEach((f) => f());
     unsubscribes = [];
     clearAllReportTimers();
+    clearInterval(serviceTimer);
+    serviceTimer = null;
+    // The next start sends these again, or clears those that no longer apply.
+    notified.forEach((message, path) => notified.set(path, ''));
     reportData = () => {};
     started = false;
     ready = false;

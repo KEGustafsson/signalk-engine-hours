@@ -65,17 +65,31 @@ async function request(url, method = 'GET', body = undefined) {
 const engineUrl = (path) => `${BASE}/engines/${encodeURIComponent(path)}`;
 
 export const getEngines = () => request(`${BASE}/engines`);
-// Both name the trip to end. Undo works even if the reset's answer got lost.
+// Ending a trip or service interval names it by id, and so does undoing that.
+// It works even if the first answer got lost.
 export const resetTripHours = (path, tripId) =>
   request(`${engineUrl(path)}/trip/reset`, 'POST', { tripId });
 export const undoTripReset = (path, tripId) =>
   request(`${engineUrl(path)}/trip/undo`, 'POST', { tripId });
 // Edits name the revision that was on screen, so they can't change a newer one.
-const revisionUrl = ({ path, revision }) =>
-  `${engineUrl(path)}?revision=${encodeURIComponent(revision)}`;
+const revisionUrl = ({ path, revision }, rest = '') =>
+  `${engineUrl(path)}${rest}?revision=${encodeURIComponent(revision)}`;
 export const updateEngine = (engine, changes) =>
   request(revisionUrl(engine), 'PATCH', changes);
 export const removeEngine = (engine) => request(revisionUrl(engine), 'DELETE');
+const serviceUrl = (path, id) => `${engineUrl(path)}/services/${id}`;
+export const addService = (engine, service) =>
+  request(revisionUrl(engine, '/services'), 'POST', service);
+export const updateService = (engine, id, service) =>
+  request(revisionUrl(engine, `/services/${id}`), 'PUT', service);
+export const removeService = (engine, id) =>
+  request(revisionUrl(engine, `/services/${id}`), 'DELETE');
+export const restoreService = (engine, id) =>
+  request(revisionUrl(engine, `/services/${id}/restore`), 'POST');
+export const markServiceDone = (path, id, doneId) =>
+  request(`${serviceUrl(path, id)}/done`, 'POST', { doneId });
+export const undoServiceDone = (path, id, doneId) =>
+  request(`${serviceUrl(path, id)}/undo`, 'POST', { doneId });
 
 // What the signed-in person may do. The server enforces it; the page only uses
 // this to avoid offering buttons that would be refused.

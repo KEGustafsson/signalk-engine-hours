@@ -14,6 +14,7 @@
   --tenth: #f4f8f8;
   --tenth-ink: #14252e;
   --accent: #0b6e4f;
+  --soon: #8a5300;
   --on-accent: #ffffff;
   --danger: #a9261c;
   --focus: #0f5bd1;
@@ -32,6 +33,7 @@
   --tenth: #dbe6e9;
   --tenth-ink: #0b1519;
   --accent: #4fc79a;
+  --soon: #f2b84b;
   --on-accent: #06231a;
   --danger: #ff8d80;
   --focus: #8cc2ff;
@@ -51,6 +53,7 @@
   --tenth-ink: #000000;
   --accent: #e60000;
   --on-accent: #000000;
+  --soon: #e60000;
   --danger: #f00000;
   --focus: #ff0000;
 }
@@ -159,6 +162,7 @@ main {
 
 .engines {
   display: grid;
+  align-items: start;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
   gap: 1rem;
 }
@@ -196,7 +200,8 @@ main {
   background: var(--panel);
 }
 
-.engine header,
+.engine > header,
+.services header,
 .engine footer,
 .trip {
   display: flex;
@@ -276,6 +281,107 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
+/* ---------- Service ---------- */
+
+.services {
+  padding: 0.5rem 0 1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.services h3 {
+  margin: 0;
+  font-size: 1.0625rem;
+  font-weight: 400;
+  color: var(--soft);
+}
+
+.unsent {
+  padding-top: 0.75rem;
+}
+
+.unsent,
+.services .none {
+  color: var(--soft);
+}
+
+.services ul {
+  display: grid;
+  gap: 0.875rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.service {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  column-gap: 0.75rem;
+}
+
+.service > div {
+  grid-column: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.service strong,
+.service span {
+  display: block;
+}
+
+.service strong {
+  font-weight: 600;
+}
+
+.service span {
+  color: var(--soft);
+}
+
+.service .button.quiet {
+  margin: 0;
+  padding: 0.375rem;
+}
+
+.service progress {
+  display: block;
+  width: 100%;
+  height: 0.375rem;
+  margin-top: 0.375rem;
+  overflow: hidden;
+  border: 0;
+  border-radius: 0.25rem;
+  background: var(--line);
+  appearance: none;
+  color: var(--accent);
+}
+
+.service progress::-webkit-progress-bar {
+  background: var(--line);
+}
+
+.service progress::-webkit-progress-value {
+  background: currentcolor;
+}
+
+.service progress::-moz-progress-bar {
+  background: currentcolor;
+}
+
+.service[data-state='soon'] span,
+.service[data-state='soon'] progress {
+  color: var(--soon);
+}
+
+.service[data-state='due'] span,
+.service[data-state='due'] progress {
+  color: var(--danger);
+}
+
+.service[data-state='due'] span {
+  font-weight: 600;
+}
+
 .trip .label {
   display: block;
   color: var(--soft);
@@ -302,6 +408,10 @@ main {
   text-decoration: underline;
   text-underline-offset: 0.2em;
   cursor: pointer;
+}
+
+.services > .undo {
+  margin-top: 0.25rem;
 }
 
 .undo[hidden] {
@@ -433,6 +543,30 @@ dialog input[aria-invalid='true'] + small,
   display: none;
 }
 
+.help {
+  color: var(--soft);
+  font-size: 0.9375rem;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: end;
+  gap: 0.75rem;
+}
+
+.ideas {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.ideas .button {
+  padding: 0.375rem 0.75rem;
+  border-color: var(--line);
+  font-weight: 400;
+}
+
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -440,7 +574,8 @@ dialog input[aria-invalid='true'] + small,
   gap: 0.625rem;
 }
 
-#editor-remove {
+#editor-remove,
+#service-editor-remove {
   margin-right: auto;
 }
 
@@ -480,7 +615,8 @@ dialog input[aria-invalid='true'] + small,
     flex: 1 0 auto;
   }
 
-  #editor-remove {
+  #editor-remove,
+  #service-editor-remove {
     flex-basis: 100%;
     order: 1;
     margin-right: 0;

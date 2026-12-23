@@ -60,6 +60,46 @@ describe('web app formatting', function () {
     assert.equal(ago('nonsense'), '');
   });
 
+  it('says when service is due', function () {
+    const when = (state, hours, dueOn = null) =>
+      format.serviceWhen(
+        { state, remaining: hours === null ? null : hours * 3600, dueOn },
+        '2026-06-01',
+      );
+    // "9,5" in many languages, and other digits in some
+    const h = (hours) => `${new Intl.NumberFormat().format(hours)} h`;
+    assert.equal(when('ok', 40.9), `In ${h(40)}`);
+    assert.equal(when('soon', 9.57, '2026-08-30'), `In ${h(9.5)} or 3 months`);
+    assert.equal(when('ok', null, '2026-06-22'), 'In 3 weeks');
+    assert.equal(when('ok', null, '2026-06-02'), 'In 1 day');
+    assert.equal(when('due', 0), 'Due now');
+    assert.equal(when('due', null, '2026-06-01'), 'Due now');
+    assert.equal(when('due', -12, '2026-07-11'), `Overdue by ${h(12)}`);
+    assert.equal(
+      when('due', -12, '2026-05-29'),
+      `Overdue by ${h(12)} and 3 days`,
+    );
+  });
+
+  it('puts the most urgent service first', function () {
+    const order = [
+      { id: 'a', state: 'ok', progress: 0.2 },
+      { id: 'b', state: 'due', progress: 1.1 },
+      { id: 'e', state: 'due', progress: 1.6 },
+      { id: 'c', state: 'ok', progress: 0.8 },
+      { id: 'd', state: 'soon', progress: 0.95 },
+    ].sort(format.byUrgency);
+    assert.equal(order.map((s) => s.id).join(''), 'ebdca');
+  });
+
+  it('reads optional intervals', function () {
+    assert.equal(format.parseInterval(' '), null);
+    assert.equal(format.parseInterval('12,5'), 12.5);
+    ['0', '-5', 'x', '1 2'].forEach((text) =>
+      assert.ok(Number.isNaN(format.parseInterval(text)), text),
+    );
+  });
+
   it('reads hours the way people type them', function () {
     const { parseHours } = format;
     assert.equal(parseHours('4213.5'), 15168600);
@@ -69,6 +109,16 @@ describe('web app formatting', function () {
     assert.equal(parseHours('0'), 0);
     ['', '-1', 'abc', '1:75', '1.2.3', '1e5', '4,213.5'].forEach((text) =>
       assert.equal(parseHours(text), null, text),
+    );
+  });
+
+  it('reads when a job was last done, also below zero', function () {
+    const { parseDoneHours } = format;
+    assert.equal(parseDoneHours('4213,5'), 15168600);
+    assert.equal(parseDoneHours(' -1.5 '), -5400);
+    assert.equal(parseDoneHours('-1:30'), -5400);
+    ['', '-', '--1', 'abc'].forEach((text) =>
+      assert.equal(parseDoneHours(text), null, text),
     );
   });
 });
