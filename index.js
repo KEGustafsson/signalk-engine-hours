@@ -20,7 +20,7 @@ module.exports = function createPlugin(app) {
   // user switches between them (see parseStored).
   const MONITORED_PATH = /^propulsion\.([^.]+)\.(?:revolutions|state)$/;
   const MAX_NAME_LENGTH = 40;
-  // How long the web app offers to undo a trip reset.
+  // How long a trip reset can be undone.
   const UNDO_MS = 24 * 3600 * 1000;
   // Accrual is capped at this many sampling periods to absorb a couple of
   // missed updates without counting a long data gap / forward clock jump as
@@ -355,8 +355,9 @@ module.exports = function createPlugin(app) {
     );
   }
 
+  const isRecent = (iso) => Date.now() - Date.parse(iso) < UNDO_MS;
+
   function describeEngine(engine) {
-    const now = Date.now();
     return {
       path: engine.path,
       id: engine.path.split('.')[1],
@@ -366,7 +367,7 @@ module.exports = function createPlugin(app) {
       tripId: engine.tripId,
       // The trip that a recent reset ended, so anyone can still take it back.
       lastTrip:
-        engine.lastTrip && now - Date.parse(engine.lastTrip.endedAt) < UNDO_MS
+        engine.lastTrip && isRecent(engine.lastTrip.endedAt)
           ? { id: engine.lastTrip.id, runTime: engine.lastTrip.runTime }
           : null,
       revision: engine.revision,
@@ -830,7 +831,7 @@ module.exports = function createPlugin(app) {
       '/engines/:path/trip/undo',
       changeTrip((engine, id, ended, res) => {
         const runTimeTrip = ended && engine.runTimeTrip + ended.runTime;
-        if (!ended || !isDuration(runTimeTrip)) {
+        if (!ended || !isRecent(ended.endedAt) || !isDuration(runTimeTrip)) {
           res.json({ undone: false, engine: describeEngine(engine) });
           return undefined;
         }

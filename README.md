@@ -47,11 +47,15 @@ The HTTP API is under `/plugins/signalk-engine-hours`. Durations are in seconds 
 
 `GET /engines` gives both ids. They keep a late request from changing something newer:
 
-- `tripId` changes when a trip is reset, restored or edited. Repeating a reset answers 200 and changes nothing. Undo works until the next reset or trip edit, and answers `undone: false` when there is nothing to undo.
-- `revision` changes with every edit, not with a trip reset.
+- `tripId` changes when a trip is reset, restored or edited. Repeating a reset answers 200 and changes nothing. Undo works for a day, or until the next reset or trip edit, and answers `undone: false` when there is nothing to undo.
+- `revision` changes with every edit, not with a trip reset or while the engine runs.
 - A reset of any other trip, an edit of an older revision and a new trip value for an older trip are answered with 409.
 
+The ids protect against other people's changes, not against the engine itself. A new total or trip is a meter reading: `PATCH` sets the counter to it when it is saved, whatever was counted while it was being typed. Counters that aren't sent keep counting.
+
 `PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
+
+When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
 
 Before going back to 1.7.0 or older, keep a copy of `engines.json` from the plugin's data directory. Older versions drop names and undo information. They also don't move hours between `revolutions` and `state`, so keep the setting that the hours are stored under or rename the `path` in the file while the server is stopped.
 

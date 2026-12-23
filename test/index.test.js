@@ -1505,7 +1505,7 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal(await trip(), 60);
       });
 
-      it('lists the trip that was reset for a day', async function () {
+      it('lists the trip that was reset for a day, and undoes it no longer than that', async function () {
         const clock = sinon.useFakeTimers({ now: baseMs, toFake: ['Date'] });
         try {
           run(MAIN, 60);
@@ -1515,8 +1515,11 @@ describe('signalk-engine-hours plugin', function () {
           assert.deepEqual(await last(), { id, runTime: 60 });
           clock.tick(24 * 3600 * 1000);
           assert.equal(await last(), null);
-          await undo(id);
-          clock.setSystemTime(baseMs);
+          assert.equal((await undo(id)).body.undone, false);
+          assert.equal(await trip(), 0);
+          clock.setSystemTime(baseMs + 24 * 3600 * 1000 - 1);
+          assert.equal((await undo(id)).body.undone, true);
+          assert.equal(await trip(), 60);
           assert.equal(await last(), null);
         } finally {
           clock.restore();
