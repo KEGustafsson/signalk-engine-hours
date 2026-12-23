@@ -1738,6 +1738,33 @@ describe('signalk-engine-hours plugin', function () {
         assert.deepEqual(await names(), moved);
       });
 
+      it('counts what a new entry has run before a stop during a save', async function () {
+        write.resetBehavior();
+        write.callThrough();
+        const from = 'propulsion.gen.state';
+        const to = 'propulsion.gen.revolutions';
+        await legacyPut([{ path: from, runTime: 7200, runTimeTrip: 0 }]);
+        await call('POST /engines/:path/services', {
+          path: from,
+          body: { name: 'Oil', everyHours: 10 },
+        });
+        const failSave = hold();
+        const edit = call('PATCH /engines/:path', {
+          path: from,
+          body: { name: 'Genset' },
+        });
+        await settle();
+        run(to, 60);
+        const stopping = plugin.stop();
+        failSave();
+        assert.equal((await edit).status, 500);
+        await stopping;
+        await start(defaultOptions);
+        const engine = (await listed()).find((e) => e.path === to);
+        assert.equal(engine.runTime, 60);
+        assert.equal(engine.services[0].remaining, 10 * 3600 - 60);
+      });
+
       it('can still put a reminder back if removing the next one failed', async function () {
         write.resetBehavior();
         write.callThrough();

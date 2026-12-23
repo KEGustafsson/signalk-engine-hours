@@ -70,9 +70,6 @@ module.exports = function createPlugin(app) {
   // notification path -> message shown there now, so only changes are sent. Kept
   // while the plugin is stopped, because the server keeps showing them.
   const notified = new Map();
-  // engine -> its total before it counted anything, until settleReminders() has
-  // looked at it.
-  const startTotals = new WeakMap();
   // Lists with a change that is being saved, and applied after that.
   const changing = new WeakSet();
   let serviceTimer = null;
@@ -246,6 +243,7 @@ module.exports = function createPlugin(app) {
           : new Date().toISOString(),
         services: loadServices(p.services),
         removed: loadRemoved(p.removed),
+        startTotal: isDuration(p.startTotal) ? p.startTotal : undefined,
       }));
     // Only after switching: an engine that was removed must stay removed. Files
     // from before 1.8 don't say what was monitored, so nothing is known to have
@@ -288,7 +286,8 @@ module.exports = function createPlugin(app) {
     stored.forEach((engine) => {
       const counted = live.find((item) => item.path === engine.path);
       if (counted) {
-        startTotals.set(engine, engine.runTime);
+        const { startTotal = engine.runTime } = engine;
+        Object.assign(engine, { startTotal });
         addCounted(engine, counted, counted.runTime, counted.runTimeTrip);
       }
     });
@@ -481,7 +480,8 @@ module.exports = function createPlugin(app) {
   // An engine can be stored twice, by its revolutions and by its state. Its
   // reminders belong to the entry that is sent to Signal K. This moves them there
   // after another entry has taken over, and returns whether it moved any. They
-  // are saved together with the hours, so they can't be half moved.
+  // are saved together with the hours, so they can't be half moved. Until then,
+  // `startTotal` is an entry's total before it counted anything.
   function settleReminders() {
     let moved = false;
     engines.paths.forEach((from) => {
@@ -493,8 +493,9 @@ module.exports = function createPlugin(app) {
       );
       if (to.services.length) return;
       // The hours left stay the same, less what it has run since it took over.
-      const total = startTotals.has(to) ? startTotals.get(to) : to.runTime;
-      const move = (services) => shiftServices(services, total - from.runTime);
+      const { startTotal = to.runTime } = to;
+      const move = (services) =>
+        shiftServices(services, startTotal - from.runTime);
       const revision = newId();
       Object.assign(to, {
         services: move(from.services),
@@ -508,7 +509,9 @@ module.exports = function createPlugin(app) {
       Object.assign(from, { services: [], revision: newId(), removed: null });
       moved = true;
     });
-    engines.paths.forEach((engine) => startTotals.delete(engine));
+    engines.paths.forEach((engine) =>
+      Object.assign(engine, { startTotal: undefined }),
+    );
     return moved;
   }
 
@@ -762,7 +765,7 @@ module.exports = function createPlugin(app) {
               app.debug('new engine');
               isNew = true;
               engine = newEngine(v.path);
-              startTotals.set(engine, 0);
+              engine.startTotal = 0;
               engines.paths.push(engine);
             }
 
