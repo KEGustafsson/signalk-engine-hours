@@ -49,6 +49,10 @@ module.exports = function createPlugin(app) {
   let ready = false; // they are in, so totals are complete
   let writeTimer = null;
   const metaPublished = new Set();
+  // engine -> number of reports it has sent, to tell if any came in meanwhile.
+  const reports = new WeakMap();
+  // Lists whose file couldn't be brought up to date before they were stopped.
+  const unsaved = new WeakSet();
   // path -> arrival time (ms) of its latest delta in this session.
   const lastSeen = new Map();
   let staleAfterMs = 0;
@@ -291,7 +295,12 @@ module.exports = function createPlugin(app) {
   // the save is pending is added to the values they get.
   function saveChange(edits, arrange = (paths) => paths) {
     const list = engines;
-    const start = new Map(list.paths.map((engine) => [engine, { ...engine }]));
+    const start = new Map(
+      list.paths.map((engine) => [
+        engine,
+        { ...engine, reports: reports.get(engine) },
+      ]),
+    );
     const edited = (engine) => {
       const next = { ...engine, ...edits.get(engine) };
       ['runTime', 'runTimeTrip'].forEach((key) => {
@@ -306,15 +315,13 @@ module.exports = function createPlugin(app) {
       edits.forEach((values, engine) => Object.assign(engine, edited(engine)));
       const before = list.paths;
       list.paths = arrange(before);
-      // An engine that ran or started while it was being removed is back, from
-      // zero.
+      // An engine that reported while it was being removed is back, from zero, as
+      // it would be if it had reported a moment later.
       before.forEach((engine) => {
         if (list.paths.some((item) => item.path === engine.path)) return;
         const from = start.get(engine);
-        if (!from) return;
+        if (!from || reports.get(engine) === from.reports) return;
         const seconds = engine.runTime - from.runTime;
-        const hasStarted = engine.running && !from.running;
-        if (!(seconds > 0) && !hasStarted) return;
         const back = newEngine(engine.path);
         addCounted(back, engine, seconds, seconds);
         list.paths.push(back);
@@ -536,7 +543,8 @@ module.exports = function createPlugin(app) {
       .then(() => (outdated ? save(list) : undefined))
       .catch((err) => {
         app.debug(`Write error: ${err.message}`);
-        scheduleDebouncedWrite();
+        if (engines === list) scheduleDebouncedWrite();
+        else unsaved.add(list); // stop() tries again
       });
     // Nothing is saved or changed until the stored hours are in.
     writePromise = loaded;
@@ -584,6 +592,7 @@ module.exports = function createPlugin(app) {
               engines.paths.push(engine);
             }
 
+            reports.set(engine, (reports.get(engine) || 0) + 1);
             const previousEngine = { ...engine };
 
             const tsMs = u.timestamp ? Date.parse(u.timestamp) : NaN;
@@ -1008,7 +1017,9 @@ module.exports = function createPlugin(app) {
     const data = engines;
     // A change being saved may fail and be taken back. Then try once more. Not
     // through the queue: a new run may have started, and it waits for this.
-    stopped = flushWrite().catch(() => save(data));
+    stopped = flushWrite()
+      .then(() => (unsaved.has(data) ? save(data) : undefined))
+      .catch(() => save(data));
     // A server that doesn't wait for this must not crash on it.
     stopped.catch((err) => app.debug(`Last save failed: ${err.message}`));
     engines = { paths: [] };

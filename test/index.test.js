@@ -1718,48 +1718,68 @@ describe('signalk-engine-hours plugin', function () {
         );
       });
 
-      it('keeps what an engine counted while it was being removed', async function () {
-        const until = {};
-        write.resetBehavior();
-        write.callsFake(async (...args) => {
-          await new Promise((resolve) => {
-            until.saved = resolve;
+      describe('and the engine is being removed', function () {
+        // Reports during the save, then one after it: what is on the new entry?
+        Object.entries({
+          'ran on': [[[100, 90]], [100, 150], 90, true],
+          'stopped and started at once': [
+            [
+              [0, 60],
+              [100, 60],
+            ],
+            [100, 150],
+            90,
+            true,
+          ],
+          stopped: [[[0, 90]], [0, 150], 30, false],
+          'sent nothing': [[], [100, 150], 0, true],
+        }).forEach(([name, [during, after, runTime, running]]) => {
+          it(`starts again from zero if it ${name}`, async function () {
+            const until = {};
+            write.resetBehavior();
+            write.callsFake(async (...args) => {
+              await new Promise((resolve) => {
+                until.saved = resolve;
+              });
+              return write.wrappedMethod.apply(fs, args);
+            });
+            const removal = call('DELETE /engines/:path', { path: MAIN });
+            await settle();
+            during.forEach(([value, at]) =>
+              deltaCallback(makeDelta(MAIN, value, ts(at))),
+            );
+            until.saved();
+            assert.equal((await removal).status, 200);
+            assert.equal((await listed()).length, during.length ? 1 : 0);
+            deltaCallback(makeDelta(MAIN, after[0], ts(after[1])));
+            const [engine] = await listed();
+            assert.equal(engine.runTime, runTime);
+            assert.equal(engine.running, running);
+            write.resetBehavior();
+            write.callThrough();
           });
-          return write.wrappedMethod.apply(fs, args);
         });
-        const removal = call('DELETE /engines/:path', { path: MAIN });
-        await settle();
-        deltaCallback(makeDelta(MAIN, 100, ts(90)));
-        until.saved();
-        assert.equal((await removal).status, 200);
-        const [engine] = await listed();
-        assert.equal(engine.runTime, 30);
-        assert.equal(engine.running, true);
-        write.resetBehavior();
-        write.callThrough();
-      });
 
-      it('keeps that an engine started while it was being removed', async function () {
-        const until = {};
-        write.resetBehavior();
-        write.callsFake(async (...args) => {
-          await new Promise((resolve) => {
-            until.saved = resolve;
+        it('starts again from zero if it started', async function () {
+          deltaCallback(makeDelta(MAIN, 0, ts(60)));
+          const until = {};
+          write.resetBehavior();
+          write.callsFake(async (...args) => {
+            await new Promise((resolve) => {
+              until.saved = resolve;
+            });
+            return write.wrappedMethod.apply(fs, args);
           });
-          return write.wrappedMethod.apply(fs, args);
+          const removal = call('DELETE /engines/:path', { path: MAIN });
+          await settle();
+          deltaCallback(makeDelta(MAIN, 100, ts(90)));
+          until.saved();
+          assert.equal((await removal).status, 200);
+          deltaCallback(makeDelta(MAIN, 100, ts(150)));
+          assert.equal((await listed())[0].runTime, 60);
+          write.resetBehavior();
+          write.callThrough();
         });
-        deltaCallback(makeDelta(MAIN, 0, ts(60)));
-        const removal = call('DELETE /engines/:path', { path: MAIN });
-        await settle();
-        deltaCallback(makeDelta(MAIN, 100, ts(90)));
-        until.saved();
-        assert.equal((await removal).status, 200);
-        deltaCallback(makeDelta(MAIN, 100, ts(150)));
-        const [engine] = await listed();
-        assert.equal(engine.runTime, 60);
-        assert.equal(engine.running, true);
-        write.resetBehavior();
-        write.callThrough();
       });
 
       it('keeps the hours when the plugin stops meanwhile', async function () {
@@ -2341,6 +2361,7 @@ describe('signalk-engine-hours plugin', function () {
     const MAIN = 'propulsion.main.revolutions';
     let routes;
     let read;
+    let write;
 
     beforeEach(async function () {
       await fs.writeFile(
@@ -2358,6 +2379,7 @@ describe('signalk-engine-hours plugin', function () {
         });
         return original.apply(fs, args);
       });
+      write = sinon.stub(fs, 'writeFile').callThrough();
       delete require.cache[require.resolve('../index')];
       // eslint-disable-next-line global-require
       plugin = require('../index')(app);
@@ -2369,6 +2391,7 @@ describe('signalk-engine-hours plugin', function () {
 
     afterEach(function () {
       read.restore();
+      write.restore();
       delete require.cache[require.resolve('../index')];
     });
 
@@ -2409,6 +2432,39 @@ describe('signalk-engine-hours plugin', function () {
         engines.map((e) => [e.path, e.runTime]),
         [['propulsion.main.state', 500]],
       );
+    });
+
+    it('tries again to name the path when that fails while stopping', async function () {
+      const file = path.join(tmpDir, 'engines.json');
+      write.onFirstCall().rejects(new Error('disk full'));
+      const stopped = plugin.stop();
+      read.finish();
+      await stopped;
+      assert.equal(write.callCount, 2);
+      read.restore();
+      const { engines } = JSON.parse(await fs.readFile(file));
+      assert.equal(engines.monitorPath, 'propulsion.*.revolutions');
+      assert.equal(engines.paths[0].runTime, 500);
+    });
+
+    it('tells when the path cannot be named while stopping', async function () {
+      write.rejects(new Error('disk full'));
+      const stopped = plugin.stop();
+      read.finish();
+      await assert.rejects(stopped, /disk full/);
+    });
+
+    it('names the path later when that fails while running', async function () {
+      const file = path.join(tmpDir, 'engines.json');
+      write.onFirstCall().rejects(new Error('disk full'));
+      read.finish();
+      await new Promise((json) => {
+        routes['GET /engines']({}, { json });
+      });
+      await plugin.stop();
+      read.restore();
+      const { engines } = JSON.parse(await fs.readFile(file));
+      assert.equal(engines.monitorPath, 'propulsion.*.revolutions');
     });
 
     it('still saves the stored hours when stopped before they are in', async function () {
