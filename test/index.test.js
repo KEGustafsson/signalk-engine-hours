@@ -1739,6 +1739,29 @@ describe('signalk-engine-hours plugin', function () {
         write.callThrough();
       });
 
+      it('keeps that an engine started while it was being removed', async function () {
+        const until = {};
+        write.resetBehavior();
+        write.callsFake(async (...args) => {
+          await new Promise((resolve) => {
+            until.saved = resolve;
+          });
+          return write.wrappedMethod.apply(fs, args);
+        });
+        deltaCallback(makeDelta(MAIN, 0, ts(60)));
+        const removal = call('DELETE /engines/:path', { path: MAIN });
+        await settle();
+        deltaCallback(makeDelta(MAIN, 100, ts(90)));
+        until.saved();
+        assert.equal((await removal).status, 200);
+        deltaCallback(makeDelta(MAIN, 100, ts(150)));
+        const [engine] = await listed();
+        assert.equal(engine.runTime, 60);
+        assert.equal(engine.running, true);
+        write.resetBehavior();
+        write.callThrough();
+      });
+
       it('keeps the hours when the plugin stops meanwhile', async function () {
         const reset = call('PATCH /engines/:path', {
           path: MAIN,
@@ -2369,6 +2392,22 @@ describe('signalk-engine-hours plugin', function () {
           ['main', 560, true],
           ['port', 0, false],
         ],
+      );
+    });
+
+    it('names the path in an older file even when stopped before it was read', async function () {
+      const stopped = plugin.stop();
+      read.finish();
+      await stopped;
+      plugin.start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
+      await new Promise((r) => setTimeout(r, 10));
+      read.finish();
+      const { engines } = await new Promise((json) => {
+        routes['GET /engines']({}, { json });
+      });
+      assert.deepEqual(
+        engines.map((e) => [e.path, e.runTime]),
+        [['propulsion.main.state', 500]],
       );
     });
 

@@ -306,12 +306,15 @@ module.exports = function createPlugin(app) {
       edits.forEach((values, engine) => Object.assign(engine, edited(engine)));
       const before = list.paths;
       list.paths = arrange(before);
-      // An engine that ran on while it was being removed is back, from zero.
+      // An engine that ran or started while it was being removed is back, from
+      // zero.
       before.forEach((engine) => {
         if (list.paths.some((item) => item.path === engine.path)) return;
         const from = start.get(engine);
-        if (!from || engine.runTime <= from.runTime) return;
+        if (!from) return;
         const seconds = engine.runTime - from.runTime;
+        const hasStarted = engine.running && !from.running;
+        if (!(seconds > 0) && !hasStarted) return;
         const back = newEngine(engine.path);
         addCounted(back, engine, seconds, seconds);
         list.paths.push(back);
@@ -528,7 +531,12 @@ module.exports = function createPlugin(app) {
         // while the plugin was restarting.
         list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
         updateStatus();
-        if (outdated) scheduleDebouncedWrite();
+      })
+      // Also if stopped meanwhile: the next run may monitor the other path.
+      .then(() => (outdated ? save(list) : undefined))
+      .catch((err) => {
+        app.debug(`Write error: ${err.message}`);
+        scheduleDebouncedWrite();
       });
     // Nothing is saved or changed until the stored hours are in.
     writePromise = loaded;
