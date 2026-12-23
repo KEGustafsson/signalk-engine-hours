@@ -1208,6 +1208,7 @@ describe('signalk-engine-hours plugin', function () {
       if (!query && /^(PATCH|DELETE) \/engines\/:path$/.test(route)) {
         const shown = (await listed()).find((e) => e.path === enginePath);
         if (shown) sent = { revision: shown.revision };
+        if (shown && body && 'runTimeTrip' in body) body.tripId = shown.tripId;
       }
       return new Promise((resolve) => {
         let status = 200;
@@ -1318,15 +1319,39 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal(await trip(), 90);
       });
 
+      it('leaves the current trip and its undo alone if it was not reset', async function () {
+        run(MAIN, 60);
+        const first = await tripId();
+        await reset(first);
+        const second = await tripId();
+        assert.equal((await undo(second)).body.undone, false);
+        assert.equal(await tripId(), second);
+        assert.equal((await undo(first)).body.undone, true);
+        assert.equal(await trip(), 60);
+      });
+
+      it('refuses to edit a trip that was reset meanwhile', async function () {
+        run(MAIN, 60);
+        const [{ tripId: id, revision }] = await listed();
+        await reset(id);
+        const edit = (body) =>
+          call('PATCH /engines/:path', {
+            path: MAIN,
+            query: { revision },
+            body,
+          });
+        assert.equal((await edit({ runTimeTrip: 5, tripId: id })).status, 409);
+        assert.equal((await edit({ runTimeTrip: 5 })).status, 409);
+        assert.equal((await undo(id)).body.undone, true);
+        assert.equal((await edit({ name: 'A' })).status, 200);
+      });
+
       it('refuses a reset that arrives after its undo', async function () {
         run(MAIN, 60);
         const id = await tripId();
-        assert.equal((await undo(id)).body.undone, false);
+        await reset(id);
+        await undo(id);
         assert.equal((await reset(id)).status, 409);
-        const next = await tripId();
-        await reset(next);
-        await undo(next);
-        assert.equal((await reset(next)).status, 409);
         assert.equal(await trip(), 60);
       });
 

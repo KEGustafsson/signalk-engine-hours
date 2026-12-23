@@ -13,12 +13,12 @@ Keeps the running hours of every engine on your boat, in one place, for as long 
 
 Open **Engine Hours** from the server's Webapps page.
 
-| To                           | Do this                                                                               |
-| ---------------------------- | ------------------------------------------------------------------------------------- |
-| Start a new trip             | Tap **Reset trip**. Tapped it by mistake? **Undo reset** stays on the card for a day. |
-| Match an existing hour meter | Tap **Edit** and type the total, as `1250.5`, `1250,5` or `1250:30`.                  |
-| Name an engine               | Tap **Edit** and type a name.                                                         |
-| Remove an old engine         | Tap **Edit**, then **Remove engine**.                                                 |
+| To                           | Do this                                                                                                        |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Start a new trip             | Tap **Reset trip**. Tapped it by mistake? **Undo reset** stays on the card for a day, or until the next reset. |
+| Match an existing hour meter | Tap **Edit** and type the total, as `1250.5`, `1250,5` or `1250:30`.                                           |
+| Name an engine               | Tap **Edit** and type a name.                                                                                  |
+| Remove an old engine         | Tap **Edit**, then **Remove engine**.                                                                          |
 
 On a server with security enabled, everyone who can view the boat's data can view the hours, accounts with write access can also reset the trip, and administrators can edit. Older servers only let administrators in.
 
@@ -36,16 +36,24 @@ Hours are published in seconds as `propulsion.<engine>.runTime` and `propulsion.
 
 The HTTP API is under `/plugins/signalk-engine-hours`. Durations are in seconds and `:path` is the monitored path, for example `propulsion.port.revolutions`.
 
-| Request                            | Body                                       | Access |
-| ---------------------------------- | ------------------------------------------ | ------ |
-| `GET /engines`                     |                                            | read   |
-| `POST /engines/:path/trip/reset`   | `{ "tripId": "…" }` from `GET /engines`    | write  |
-| `POST /engines/:path/trip/undo`    | the same `tripId`, to take that reset back | write  |
-| `PATCH /engines/:path?revision=…`  | any of `name`, `runTime`, `runTimeTrip`    | admin  |
-| `DELETE /engines/:path?revision=…` |                                            | admin  |
-| `GET /hours`, `PUT /hours`         | the whole list, kept for older clients     | admin  |
+| Request                            | Body                                                          | Access |
+| ---------------------------------- | ------------------------------------------------------------- | ------ |
+| `GET /engines`                     |                                                               | read   |
+| `POST /engines/:path/trip/reset`   | `{ "tripId": "…" }` from `GET /engines`                       | write  |
+| `POST /engines/:path/trip/undo`    | the same `tripId`, to take that reset back                    | write  |
+| `PATCH /engines/:path?revision=…`  | any of `name`, `runTime`, and `runTimeTrip` with its `tripId` | admin  |
+| `DELETE /engines/:path?revision=…` |                                                               | admin  |
+| `GET /hours`, `PUT /hours`         | the whole list, kept for older clients                        | admin  |
 
-`GET /engines` gives the `tripId` and the `revision`. They change with every new trip and every edit, and a request that names an old one is answered with 409 and changes nothing.
+`GET /engines` gives both ids. They keep a late request from changing something newer:
+
+- `tripId` changes when a trip is reset, restored or edited. Repeating a reset answers 200 and changes nothing. Undo works until the next reset or trip edit, and answers `undone: false` when there is nothing to undo.
+- `revision` changes with every edit, not with a trip reset.
+- A reset of any other trip, an edit of an older revision and a new trip value for an older trip are answered with 409.
+
+`PUT /hours` sets names and hours. Whether and when an engine ran comes from the engine alone, so `running` and `time` are ignored for known engines.
+
+Before going back to 1.7.0 or older, keep a copy of `engines.json` from the plugin's data directory. Older versions drop names and undo information. They also don't move hours between `revolutions` and `state`, so keep the setting that the hours are stored under or rename the `path` in the file while the server is stopped.
 
 ## Versions
 

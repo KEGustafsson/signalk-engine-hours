@@ -27,7 +27,7 @@ const cards = new Map(); // engine path -> { root, parts, engine }
 let access = { signedIn: true, trip: true, admin: true };
 let accessIsStale = true; // look it up again on the next successful load
 let boatMode = null;
-const resetting = new Set(); // paths of engines whose trip is being reset
+const busy = new Set(); // paths of engines whose trip is being reset or restored
 let refreshTimer = null;
 let latestRequest = 0;
 
@@ -135,11 +135,24 @@ function createCard(path) {
   card.parts.reset.addEventListener('click', () => resetTrip(card.engine));
   card.parts.undo.addEventListener('click', () => {
     const { lastTrip } = card.engine;
-    runUndo(() => undoReset(path, lastTrip.id));
+    runUndo(path, () => undoReset(path, lastTrip.id));
   });
   card.parts.edit.addEventListener('click', () => openEditor(card.engine));
   cards.set(path, card);
   return card;
+}
+
+function updateTripButtons({ engine, parts }) {
+  parts.reset.disabled = engine.runTimeTrip === 0 || busy.has(engine.path);
+  parts.undo.disabled = busy.has(engine.path);
+}
+
+// A second tap while the server works on the first must not count.
+function setBusy(path, value) {
+  if (value) busy.add(path);
+  else busy.delete(path);
+  const card = cards.get(path);
+  if (card) updateTripButtons(card);
 }
 
 function renderCard(engine, label) {
@@ -173,7 +186,7 @@ function renderCard(engine, label) {
     setText(parts.undo, `Undo reset of ${duration(lastTrip.runTime)}`);
   }
   parts.reset.hidden = !access.trip;
-  parts.reset.disabled = engine.runTimeTrip === 0 || resetting.has(engine.path);
+  updateTripButtons(card);
   parts.reset.setAttribute('aria-label', `Reset trip hours for ${label}`);
   parts.edit.hidden = !access.admin;
   parts.edit.setAttribute('aria-label', `Edit ${label}`);
@@ -296,29 +309,33 @@ const undoReset = async (path, tripId) =>
     ? 'Trip hours restored'
     : 'Nothing to undo. The trip was changed since.';
 
-async function runUndo(undo) {
+async function runUndo(path, undo) {
+  if (busy.has(path)) return;
+  setBusy(path, true);
   try {
     showToast(await undo());
   } catch (error) {
     showToast(`Couldn’t undo. ${error.message}.`);
   }
+  setBusy(path, false);
   refresh();
 }
 
 $('toast-undo').addEventListener('click', () => {
   const undo = undoAction;
   hideToast();
-  if (undo) runUndo(undo);
+  if (undo) undo();
 });
 
 async function resetTrip({ path, tripId }) {
-  if (resetting.has(path)) return;
+  if (busy.has(path)) return;
   const label = labelOf({ path });
-  resetting.add(path);
-  cards.get(path).parts.reset.disabled = true;
+  setBusy(path, true);
   try {
     await resetTripHours(path, tripId);
-    showToast(`${label} trip reset`, () => undoReset(path, tripId));
+    showToast(`${label} trip reset`, () =>
+      runUndo(path, () => undoReset(path, tripId)),
+    );
   } catch (error) {
     showToast(
       error.kind === 'offline'
@@ -327,7 +344,7 @@ async function resetTrip({ path, tripId }) {
         : `Trip not reset. ${error.message}.`,
     );
   }
-  resetting.delete(path);
+  setBusy(path, false);
   refresh();
 }
 
@@ -423,6 +440,8 @@ $('editor').addEventListener('submit', async (event) => {
       changes[key] = seconds;
     }
   }
+  // The trip may have been reset on another device meanwhile.
+  if ('runTimeTrip' in changes) changes.tripId = engine.tripId;
   if (!Object.keys(changes).length) {
     $('editor').close();
     return;

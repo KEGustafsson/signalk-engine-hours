@@ -746,16 +746,12 @@ module.exports = function createPlugin(app) {
     access('readwrite').post(
       '/engines/:path/trip/undo',
       changeTrip((engine, id, ended, res) => {
-        const runTimeTrip = engine.runTimeTrip + (ended ? ended.runTime : 0);
-        // A reset that hasn't arrived yet must not go through after its undo, so
-        // the trip gets a new id in that case too.
-        if ((ended || engine.tripId === id) && isDuration(runTimeTrip)) {
-          return saveEngine(res, engine, newTrip(runTimeTrip), {
-            undone: !!ended,
-          });
+        const runTimeTrip = ended && engine.runTimeTrip + ended.runTime;
+        if (!ended || !isDuration(runTimeTrip)) {
+          res.json({ undone: false, engine: describeEngine(engine) });
+          return undefined;
         }
-        res.json({ undone: false, engine: describeEngine(engine) });
-        return undefined;
+        return saveEngine(res, engine, newTrip(runTimeTrip), { undone: true });
       }),
     );
 
@@ -793,6 +789,11 @@ module.exports = function createPlugin(app) {
           !counters.every((key) => isDuration(body[key]))
         ) {
           res.status(400).json({ message: 'Invalid engine data' });
+          return undefined;
+        }
+        // A reset is no edit, so the revision doesn't tell that the trip is new.
+        if (has('runTimeTrip') && body.tripId !== engine.tripId) {
+          res.status(409).json({ message: 'The trip has changed' });
           return undefined;
         }
         const changes = { revision: newId() };
