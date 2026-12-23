@@ -2825,6 +2825,15 @@ describe('signalk-engine-hours plugin', function () {
           await fs.writeFile(file, JSON.stringify({ engines }));
           await start({ monitorPath: 'propulsion.*.state' });
           assert.equal((await listed())[0].services.length, 1);
+          // Correcting the total doesn't change what was counted.
+          const correct = (runTime) =>
+            call('PATCH /engines/:path', { path: MAIN, body: { runTime } });
+          assert.equal((await correct(60)).status, 200);
+          assert.equal((await correct(30)).status, 200);
+          await put([
+            { path: OTHER, runTime: 7200, runTimeTrip: 0 },
+            { path: MAIN, runTime: 20, runTimeTrip: 60 },
+          ]);
           await plugin.stop();
           await start({});
           const [, to] = await listed();

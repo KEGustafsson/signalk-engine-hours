@@ -243,7 +243,8 @@ module.exports = function createPlugin(app) {
           : new Date().toISOString(),
         services: loadServices(p.services),
         removed: loadRemoved(p.removed),
-        startTotal: isDuration(p.startTotal) ? p.startTotal : undefined,
+        // Below zero after a correction to less than what was counted.
+        startTotal: Number.isFinite(p.startTotal) ? p.startTotal : undefined,
       }));
     // Only after switching: an engine that was removed must stay removed. Files
     // from before 1.8 don't say what was monitored, so nothing is known to have
@@ -331,6 +332,10 @@ module.exports = function createPlugin(app) {
           next[key] += engine[key] - start.get(engine)[key];
         }
       });
+      // A corrected total leaves what was counted since the start as it is.
+      if (next.startTotal !== undefined) {
+        next.startTotal += next.runTime - engine.runTime;
+      }
       return next;
     };
     changing.add(list);
@@ -1095,12 +1100,7 @@ module.exports = function createPlugin(app) {
             body.runTime - engine.runTime,
           );
         }
-        if (has('runTime')) {
-          Object.assign(changes, {
-            runTime: body.runTime,
-            startTotal: undefined,
-          });
-        }
+        if (has('runTime')) changes.runTime = body.runTime;
         if (has('runTimeTrip')) {
           Object.assign(changes, newTrip(body.runTimeTrip));
         }
@@ -1333,9 +1333,6 @@ module.exports = function createPlugin(app) {
               // predate names don't send one: keep what is stored.
               edits.set(engine, {
                 runTime,
-                ...(runTime === engine.runTime
-                  ? {}
-                  : { startTotal: undefined }),
                 // The same trip value leaves the trip, and its undo, alone.
                 ...(runTimeTrip === engine.runTimeTrip
                   ? {}
