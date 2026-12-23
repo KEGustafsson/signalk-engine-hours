@@ -1,6 +1,7 @@
 const { readFile, writeFile, rename } = require('fs/promises');
 const { join } = require('path');
 const { version } = require('./package.json');
+const { dayOf } = require('./lib/dates');
 const {
   MAX_SERVICES,
   cleanName,
@@ -69,7 +70,8 @@ module.exports = function createPlugin(app) {
   // notification path -> message shown there now, so only changes are sent. Kept
   // while the plugin is stopped, because the server keeps showing them.
   const notified = new Map();
-  // engine -> the reminder that was removed last, to put it back on request.
+  // engine -> { service, revision }: the reminder that was removed last, and the
+  // engine's revision since then.
   const removedService = new WeakMap();
   let serviceTimer = null;
   let staleAfterMs = 0;
@@ -229,6 +231,7 @@ module.exports = function createPlugin(app) {
         runTime: sanitizeNumber(p.runTime, 0),
         ...loadTrip(p),
         revision: typeof p.revision === 'string' ? p.revision : newId(),
+        movedFrom: MONITORED_PATH.test(p.movedFrom) ? p.movedFrom : undefined,
         running: false, // intentionally non-durable: prevents phantom time accrual across restarts
         time: Number.isFinite(Date.parse(p.time))
           ? p.time
@@ -253,7 +256,7 @@ module.exports = function createPlugin(app) {
         !stored.some((item) => item.path === path)
       ) {
         app.debug(`${engine.path} is now monitored as ${path}`);
-        Object.assign(engine, { path });
+        Object.assign(engine, { path, movedFrom: engine.path });
       }
     });
     return { stored, outdated };
@@ -883,6 +886,7 @@ module.exports = function createPlugin(app) {
         monitorPath,
         updateRate: staleAfterMs / MAX_STEP_PERIODS / 1000,
         mode: mode === 'day' || mode === 'night' ? mode : null,
+        today: dayOf(new Date()),
         engines: engines.paths.map(describeEngine),
       });
     };
@@ -1108,22 +1112,27 @@ module.exports = function createPlugin(app) {
       '/engines/:path/services/:service',
       withService((service, engine, req, res) => {
         const services = engine.services.filter((item) => item !== service);
-        removedService.set(engine, service);
-        return saveEngine(res, engine, { services, revision: newId() });
+        const revision = newId();
+        return saveEngine(res, engine, { services, revision }).then(() => {
+          // Unless saving failed.
+          if (engine.revision === revision) {
+            removedService.set(engine, { service, revision });
+          }
+        });
       }),
     );
 
-    // Puts back the reminder that was just removed, as it was. The revision shows
-    // that nobody has edited the engine since.
+    // Puts back the reminder that was just removed, as it was. Only as long as
+    // nobody has edited the engine since: a new total would have moved it.
     router.post(
       '/engines/:path/services/:service/restore',
       changeRevision((engine, req, res) => {
-        const service = removedService.get(engine);
+        const { service, revision } = removedService.get(engine) || {};
         if (!service || service.id !== req.params.service) {
           res.status(404).json({ message: 'Reminder not found' });
           return undefined;
         }
-        if (engine.services.some((item) => item.id === service.id)) {
+        if (engine.revision !== revision) {
           res.status(409).json({ message: 'It has changed meanwhile' });
           return undefined;
         }
@@ -1170,18 +1179,6 @@ module.exports = function createPlugin(app) {
         };
       },
     );
-
-    // A list from before the detection setting was changed names an engine by its
-    // old path. It means the engine that has moved, which must keep its reminders.
-    function hasMoved(path, engine, sent) {
-      const match = path.match(MONITORED_PATH);
-      return (
-        !!match &&
-        engine.path === monitorPath.replace('*', match[1]) &&
-        MONITORED_PATH.test(engine.path) &&
-        !sent.has(engine.path)
-      );
-    }
 
     // Original whole-list API, kept for existing integrations. PUT replaces the list
     // with the values as sent; the routes above change one thing at a time.
@@ -1230,7 +1227,11 @@ module.exports = function createPlugin(app) {
           paths.forEach((p, index) => {
             const engine =
               before.find((item) => item.path === p.path) ||
-              before.find((item) => hasMoved(p.path, item, order));
+              // A list from before the detection setting was changed. The engine
+              // has moved since and must keep its reminders.
+              before.find(
+                (item) => item.movedFrom === p.path && !order.has(item.path),
+              );
             if (engine) order.set(engine.path, index);
             const { runTime, runTimeTrip } = p;
             if (engine) {

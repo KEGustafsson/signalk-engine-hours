@@ -96,8 +96,8 @@ function hourSpan(seconds) {
   return `${new Intl.NumberFormat().format(shown)} h`;
 }
 
-// "In 40 h or 3 months", "Due now", "12 h overdue"
-export function serviceWhen(service, today = localDate()) {
+// "In 40 h or 3 months", "Due now", "Overdue by 12 h". `today` is the boat's day.
+export function serviceWhen(service, today) {
   const left = service.remaining;
   const daysLeft = service.dueOn
     ? Math.round((Date.parse(service.dueOn) - Date.parse(today)) / 86400000)
@@ -110,8 +110,7 @@ export function serviceWhen(service, today = localDate()) {
   }
   const spans = [];
   if (left !== null) spans.push(hourSpan(left));
-  // Not due yet on the boat, even if this device is a day ahead.
-  if (daysLeft !== null) spans.push(calendarSpan(Math.max(1, daysLeft)));
+  if (daysLeft !== null) spans.push(calendarSpan(daysLeft));
   return `In ${spans.join(' or ')}`;
 }
 
@@ -126,14 +125,4 @@ export function parseInterval(text) {
   const value = String(text).trim().replace(',', '.');
   if (!value) return null;
   return /^\d+(\.\d+)?$/.test(value) && Number(value) > 0 ? Number(value) : NaN;
-}
-
-// Today as the date fields use it, in this device's time zone.
-export function localDate(date = new Date()) {
-  const pad = (n) => String(n).padStart(2, '0');
-  return [
-    date.getFullYear(),
-    pad(date.getMonth() + 1),
-    pad(date.getDate()),
-  ].join('-');
 }

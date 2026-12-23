@@ -3,6 +3,7 @@ const sinon = require('sinon');
 const fs = require('fs/promises');
 const path = require('path');
 const os = require('os');
+const { dayOf } = require('../lib/dates');
 const createPlugin = require('../index');
 
 describe('signalk-engine-hours plugin', function () {
@@ -1311,6 +1312,7 @@ describe('signalk-engine-hours plugin', function () {
       run(MAIN, 60);
       const { body } = await call('GET /engines');
       assert.equal(body.mode, 'night');
+      assert.equal(body.today, dayOf(new Date()));
       assert.equal(body.updateRate, 60);
       assert.deepEqual(body.engines, [
         {
@@ -1673,6 +1675,35 @@ describe('signalk-engine-hours plugin', function () {
         const [engine] = JSON.parse(file).engines.paths;
         return [engine.runTime, engine.runTimeTrip];
       }
+
+      it('can still put a reminder back if removing the next one failed', async function () {
+        write.resetBehavior();
+        write.callThrough();
+        const send = (method, service, action = '') =>
+          call(`${method} /engines/:path/services/:service${action}`, {
+            path: MAIN,
+            service,
+          });
+        const add = (name) =>
+          call('POST /engines/:path/services', {
+            path: MAIN,
+            body: { name, everyHours: 5 },
+          });
+        await add('Oil');
+        await add('Belt');
+        assert.equal((await send('DELETE', 'oil')).status, 200);
+        const failSave = hold();
+        const removing = send('DELETE', 'belt');
+        await settle();
+        failSave();
+        assert.equal((await removing).status, 500);
+        const { status, body } = await send('POST', 'oil', '/restore');
+        assert.equal(status, 200);
+        assert.deepEqual(
+          body.engine.services.map(({ id }) => id),
+          ['belt', 'oil'],
+        );
+      });
 
       it('keeps counting and never shows or stores the change', async function () {
         const reset = call('PATCH /engines/:path', {
@@ -2405,8 +2436,25 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal((await restore({ revision })).status, 200);
         assert.deepEqual((await listed())[0].services, services);
         assert.equal((await restore({ revision })).status, 409); // outdated
-        assert.equal((await restore()).status, 409); // already there
+        assert.equal((await restore()).status, 409); // done already
         assert.equal((await undoFinish(doneId)).body.undone, true);
+      });
+
+      it('puts nothing back once the engine was edited', async function () {
+        run(MAIN, 60);
+        await addOil();
+        const service = 'oil-and-filter';
+        await call(`DELETE ${SERVICES}/:service`, { path: MAIN, service });
+        await call('PATCH /engines/:path', {
+          path: MAIN,
+          body: { runTime: 7200 },
+        });
+        const { status } = await call(`POST ${SERVICES}/:service/restore`, {
+          path: MAIN,
+          service,
+        });
+        assert.equal(status, 409);
+        assert.deepEqual((await listed())[0].services, []);
       });
 
       it('edits a reminder and survives a restart', async function () {
@@ -2459,6 +2507,16 @@ describe('signalk-engine-hours plugin', function () {
           assert.equal(engine.runTime, 7200);
           assert.equal(engine.services[0].remaining, services[0].remaining);
           assert.equal(engine.services[0].doneId, services[0].doneId);
+        });
+
+        it('go when a list replaces the engine without such a change', async function () {
+          run(MAIN, 60);
+          await addOil();
+          await put([{ path: NEW, runTime: 7200, runTimeTrip: 0 }]);
+          assert.deepEqual(
+            (await listed()).map(({ path, services }) => [path, services]),
+            [[NEW, []]],
+          );
         });
 
         it('say which of two entries is sent to Signal K', async function () {

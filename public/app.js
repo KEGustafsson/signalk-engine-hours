@@ -19,7 +19,6 @@ import {
   duration,
   editableHours,
   engineName,
-  localDate,
   meterDigits,
   parseHours,
   parseInterval,
@@ -37,6 +36,7 @@ const cards = new Map(); // engine path -> { root, parts, engine }
 let access = { signedIn: true, trip: true, admin: true };
 let accessIsStale = true; // look it up again on the next successful load
 let boatMode = null;
+let today = ''; // on the boat, which may be in another time zone
 const busy = new Set(); // reset, done and undo actions under way
 let refreshTimer = null;
 let latestRequest = 0;
@@ -213,7 +213,7 @@ function renderServices(card, engine, label) {
     const part = (name) => row.querySelector(`[data-service-${name}]`);
     row.dataset.state = service.state;
     setText(part('name'), service.name);
-    setText(part('when'), serviceWhen(service));
+    setText(part('when'), serviceWhen(service, today));
     part('progress').value = service.progress;
     part('progress').setAttribute('aria-label', 'Interval used');
     part('done').hidden = !access.trip;
@@ -365,6 +365,7 @@ async function refresh() {
     accessIsStale = false;
     $('sign-in').hidden = access.signedIn;
     boatMode = data.mode;
+    today = data.today;
     applyDisplay();
     render(data.engines);
     setLink('live', 'Live');
@@ -474,11 +475,17 @@ function markDone({ path }, service) {
 let editing = null; // { engine, label, initial }
 let removing = null; // { engine, label }
 
+// Everything in a dialog that sends or leads to another request.
+function setPending(name, pending) {
+  [$(`${name}-save`), $(`${name}-remove`)].forEach((button) => {
+    if (button) button.disabled = pending;
+  });
+}
+
 // Runs a dialog's request and shows how it went. The dialog's save button and
 // error line are named after it.
 async function submitDialog({ name, isOpen, send, done, failed }) {
-  const button = $(`${name}-save`);
-  button.disabled = true;
+  setPending(name, true);
   try {
     const answer = await send();
     if (isOpen()) $(name).close();
@@ -495,7 +502,7 @@ async function submitDialog({ name, isOpen, send, done, failed }) {
     if (isOpen()) $(`${name}-error`).textContent = problem;
     else showToast(problem);
   } finally {
-    if (isOpen()) button.disabled = false;
+    if (isOpen()) setPending(name, false);
   }
 }
 
@@ -529,7 +536,7 @@ function openEditor(engine) {
   });
   HOUR_FIELDS.forEach(([field]) => showHint(field));
   $('editor-error').textContent = '';
-  $('editor-save').disabled = false;
+  setPending('editor', false);
   $('editor').showModal();
 }
 
@@ -590,7 +597,7 @@ $('editor-remove').addEventListener('click', () => {
       ' Its other entry stays, and its hours are used if you change how the plugin detects engines.';
   }
   $('remover-error').textContent = '';
-  $('remover-save').disabled = false;
+  setPending('remover', false);
   $('remover').showModal();
 });
 $('remover-cancel').addEventListener('click', () => $('remover').close());
@@ -631,7 +638,7 @@ function openServiceEditor(engine, service = null) {
     hours: service?.everyHours ?? '',
     months: service?.everyMonths ?? '',
     'done-hours': editableHours(service ? service.doneRunTime : engine.runTime),
-    'done-date': service ? service.doneOn : localDate(),
+    'done-date': service ? service.doneOn : today,
   };
   serviceEdit = { engine, service, initial };
   $('service-editor-title').textContent = service
@@ -641,11 +648,11 @@ function openServiceEditor(engine, service = null) {
     $(`service-${field}`).value = value;
     $(`service-${field}`).setAttribute('aria-invalid', 'false');
   });
-  $('service-done-date').max = localDate();
+  $('service-done-date').max = today;
   $('service-editor-ideas').hidden = !!service;
   $('service-editor-remove').hidden = !service;
   $('service-editor-error').textContent = '';
-  $('service-editor-save').disabled = false;
+  setPending('service-editor', false);
   $('service-editor').showModal();
 }
 
@@ -714,7 +721,7 @@ function readServiceForm() {
     if (value('done-date') < $('service-done-date').min) {
       return { field: 'done-date', problem: 'Check the year.' };
     }
-    if (value('done-date') > localDate()) {
+    if (value('done-date') > today) {
       return { field: 'done-date', problem: 'Choose today or an earlier day.' };
     }
   }

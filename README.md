@@ -39,7 +39,7 @@ Hours are published in seconds as `propulsion.<engine>.runTime` and `propulsion.
 
 A service reminder is published as `notifications.propulsion.<engine>.service.<id>`: `alert` for the last tenth of its interval, `warn` once it is due and `normal` after it is done or removed.
 
-The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored path, for example `propulsion.port.revolutions`. Running times (`runTime`, `runTimeTrip`, `remaining`) are in seconds, `everyHours` is in hours and `everyMonths` in months. Dates like `2026-05-10` are calendar days, and a reminder falls due by the day in the server's time zone.
+The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored path, for example `propulsion.port.revolutions`. Running times (`runTime`, `runTimeTrip`, `remaining`) are in seconds, `everyHours` is in hours and `everyMonths` in months. Dates like `2026-05-10` are calendar days, and a reminder falls due by the day in the server's time zone, which `GET /engines` gives as `today`.
 
 | Request                                               | Body                                                                                                             | Access |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------ |
@@ -53,7 +53,7 @@ The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored 
 | `POST /engines/:path/services/:id/done`               | `{ "doneId": "…" }` from `GET /engines`                                                                          | write  |
 | `POST /engines/:path/services/:id/undo`               | the same `doneId`, to take that back                                                                             | write  |
 | `DELETE /engines/:path/services/:id?revision=…`       |                                                                                                                  | admin  |
-| `POST /engines/:path/services/:id/restore?revision=…` | to put back the reminder removed last                                                                            | admin  |
+| `POST /engines/:path/services/:id/restore?revision=…` | with the revision that removing it returned, to put it back                                                      | admin  |
 | `GET /hours`, `PUT /hours`                            | the whole list, kept for older clients                                                                           | admin  |
 
 `GET /engines` gives these ids. They keep a late request from changing something newer:

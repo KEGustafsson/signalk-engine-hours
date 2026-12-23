@@ -66,20 +66,19 @@ describe('web app formatting', function () {
         { state, remaining: hours === null ? null : hours * 3600, dueOn },
         '2026-06-01',
       );
-    const number = new Intl.NumberFormat().format(9.5); // "9,5" in many languages
-    assert.equal(when('ok', 40.9), 'In 40 h');
-    assert.equal(
-      when('soon', 9.57, '2026-08-30'),
-      `In ${number} h or 3 months`,
-    );
+    // "9,5" in many languages, and other digits in some
+    const h = (hours) => `${new Intl.NumberFormat().format(hours)} h`;
+    assert.equal(when('ok', 40.9), `In ${h(40)}`);
+    assert.equal(when('soon', 9.57, '2026-08-30'), `In ${h(9.5)} or 3 months`);
     assert.equal(when('ok', null, '2026-06-22'), 'In 3 weeks');
     assert.equal(when('ok', null, '2026-06-02'), 'In 1 day');
-    // This device is a day ahead of the boat.
-    assert.equal(when('ok', null, '2026-06-01'), 'In 1 day');
     assert.equal(when('due', 0), 'Due now');
     assert.equal(when('due', null, '2026-06-01'), 'Due now');
-    assert.equal(when('due', -12, '2026-07-11'), 'Overdue by 12 h');
-    assert.equal(when('due', -12, '2026-05-29'), 'Overdue by 12 h and 3 days');
+    assert.equal(when('due', -12, '2026-07-11'), `Overdue by ${h(12)}`);
+    assert.equal(
+      when('due', -12, '2026-05-29'),
+      `Overdue by ${h(12)} and 3 days`,
+    );
   });
 
   it('puts the most urgent service first', function () {
