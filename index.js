@@ -46,6 +46,7 @@ module.exports = function createPlugin(app) {
   let started = false;
   let stopped = Promise.resolve(); // the previous run's last save
   let loaded = Promise.resolve(); // settles when the stored engines are in
+  let ready = false; // they are in, so totals are complete
   let writeTimer = null;
   const metaPublished = new Set();
   // path -> arrival time (ms) of its latest delta in this session.
@@ -397,7 +398,8 @@ module.exports = function createPlugin(app) {
         app.debug(`Cannot extract engine name from path: ${engine.path}`);
         return;
       }
-      if (!isPublisher(engine)) return;
+      // Loading ends with a report of every engine.
+      if (!ready || !isPublisher(engine)) return;
       const engineName = matches[1];
       app.handleMessage(plugin.id, {
         context: `vessels.${app.selfId}`,
@@ -463,6 +465,7 @@ module.exports = function createPlugin(app) {
     };
 
     started = true;
+    ready = false;
     // This run's engines. After a stop, `engines` is a different object.
     const list = engines;
     list.monitorPath = monitorPath;
@@ -488,6 +491,7 @@ module.exports = function createPlugin(app) {
       })
       .then(() => {
         if (engines !== list) return; // stopped meanwhile
+        ready = true;
         app.debug(`Number of engines: ${list.paths.length}`);
         app.debug(JSON.stringify(list.paths));
         list.paths.forEach((engine) => reportData(engine));
@@ -633,7 +637,10 @@ module.exports = function createPlugin(app) {
     }
 
     // Publishes the engines and stops the timers of those that are gone.
-    function publishEngines() {
+    // Not if the plugin was restarted meanwhile: `run` holds the engines of the run
+    // that made the change, and the next one publishes its own.
+    function publishEngines(run) {
+      if (engines !== run) return;
       const keep = new Set(engines.paths.map((engine) => engine.path));
       Array.from(reportTimers.keys())
         .filter((path) => !keep.has(path))
@@ -705,8 +712,20 @@ module.exports = function createPlugin(app) {
       );
     }
 
-    access('readonly').get('/engines', async (req, res) => {
-      await loaded;
+    // For routes that list engines. A partial list must not get out: sent back
+    // with PUT /hours it would remove the engines that were missing.
+    const whenLoaded = (handler) => async (req, res) => {
+      let current;
+      do {
+        current = loaded;
+        // eslint-disable-next-line no-await-in-loop -- restarted meanwhile
+        await current;
+      } while (current !== loaded);
+      if (started) handler(req, res);
+      else res.status(503).json({ message: 'Plugin is stopped' });
+    };
+
+    const listEngines = (req, res) => {
       const mode =
         typeof app.getSelfPath === 'function'
           ? app.getSelfPath('environment.mode.value')
@@ -718,7 +737,8 @@ module.exports = function createPlugin(app) {
         mode: mode === 'day' || mode === 'night' ? mode : null,
         engines: engines.paths.map(describeEngine),
       });
-    });
+    };
+    access('readonly').get('/engines', whenLoaded(listEngines));
 
     // For the two everyday trip actions, which only need write access. Both name
     // the trip that a reset ends.
@@ -829,11 +849,12 @@ module.exports = function createPlugin(app) {
     router.delete(
       '/engines/:path',
       changeRevision((engine, req, res) => {
+        const run = engines;
         const without = (paths) => paths.filter((item) => item !== engine);
         return answerWhenSaved(
           saveChange(new Map(), without),
           () => {
-            publishEngines();
+            publishEngines(run);
             res.json({ removed: engine.path });
           },
           () => res.status(500).json({ message: 'Failed to save data' }),
@@ -842,7 +863,7 @@ module.exports = function createPlugin(app) {
     );
 
     // Original whole-list API, kept for existing integrations.
-    router.get('/hours', (req, res) => {
+    const listHours = (req, res) => {
       res.json({
         paths: engines.paths.map((engine) => ({
           path: engine.path,
@@ -853,7 +874,8 @@ module.exports = function createPlugin(app) {
           time: engine.time,
         })),
       });
-    });
+    };
+    router.get('/hours', whenLoaded(listHours));
     router.put('/hours', (req, res) => {
       if (!mayWrite(req)) {
         res.status(403).send('Permission denied');
@@ -877,7 +899,8 @@ module.exports = function createPlugin(app) {
         new Set(paths.map((p) => p.path)).size === paths.length
       ) {
         inTurn(res, () => {
-          const before = [...engines.paths];
+          const run = engines;
+          const before = [...run.paths];
           const edits = new Map();
           const added = [];
           paths.forEach((p) => {
@@ -931,7 +954,7 @@ module.exports = function createPlugin(app) {
           return answerWhenSaved(
             saveChange(edits, arrange),
             () => {
-              publishEngines();
+              publishEngines(run);
               res.status(200).send('OK');
             },
             () => res.status(500).send('Failed to save data'),
@@ -950,6 +973,7 @@ module.exports = function createPlugin(app) {
     clearAllReportTimers();
     reportData = () => {};
     started = false;
+    ready = false;
     const data = engines;
     // A change being saved may fail and be taken back. Then try once more. Not
     // through the queue: a new run may have started, and it waits for this.

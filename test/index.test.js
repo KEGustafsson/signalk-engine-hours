@@ -44,6 +44,16 @@ describe('signalk-engine-hours plugin', function () {
     return router;
   }
 
+  // Starts the plugin and waits until the stored hours are in.
+  async function start(options) {
+    plugin.start(options);
+    const routes = {};
+    plugin.registerWithRouter(fakeRouter(routes));
+    await new Promise((json) => {
+      routes['GET /engines']({}, { json });
+    });
+  }
+
   beforeEach(async function () {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sk-engine-test-'));
     deltaCallback = null;
@@ -100,8 +110,8 @@ describe('signalk-engine-hours plugin', function () {
   });
 
   describe('plugin.start', function () {
-    it('should subscribe to the correct path and period', function () {
-      plugin.start(defaultOptions);
+    it('should subscribe to the correct path and period', async function () {
+      await start(defaultOptions);
       const call = app.subscriptionmanager.subscribe.getCall(0);
       const subscription = call.args[0];
       assert.equal(subscription.context, 'vessels.self');
@@ -109,14 +119,14 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(subscription.subscribe[0].period, 60000);
     });
 
-    it('should use custom monitorPath from options', function () {
-      plugin.start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
+    it('should use custom monitorPath from options', async function () {
+      await start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
       const call = app.subscriptionmanager.subscribe.getCall(0);
       assert.equal(call.args[0].subscribe[0].path, 'propulsion.*.state');
     });
 
-    it('should default updateRate to 60 when not provided', function () {
-      plugin.start({ monitorPath: 'propulsion.*.revolutions' });
+    it('should default updateRate to 60 when not provided', async function () {
+      await start({ monitorPath: 'propulsion.*.revolutions' });
       const call = app.subscriptionmanager.subscribe.getCall(0);
       assert.equal(call.args[0].subscribe[0].period, 60000);
 
@@ -144,7 +154,7 @@ describe('signalk-engine-hours plugin', function () {
         JSON.stringify(existingData),
       );
 
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       // Wait for async file read
       await new Promise((r) => setTimeout(r, 100));
 
@@ -155,7 +165,7 @@ describe('signalk-engine-hours plugin', function () {
     });
 
     it('should handle missing engines file gracefully', async function () {
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
 
       assert.ok(app.debug.calledWith('No engines file found, starting fresh'));
@@ -167,7 +177,7 @@ describe('signalk-engine-hours plugin', function () {
         'not valid json{{{',
       );
 
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
 
       assert.ok(app.debug.calledWithMatch(/Error parsing engines.json/));
@@ -179,7 +189,7 @@ describe('signalk-engine-hours plugin', function () {
         JSON.stringify({ foo: 'bar' }),
       );
 
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
 
       assert.ok(app.debug.calledWith('Invalid data structure in engines.json'));
@@ -191,7 +201,7 @@ describe('signalk-engine-hours plugin', function () {
         JSON.stringify({ engines: { paths: 'not-array' } }),
       );
 
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
 
       assert.ok(app.debug.calledWith('Invalid data structure in engines.json'));
@@ -203,7 +213,7 @@ describe('signalk-engine-hours plugin', function () {
         JSON.stringify({ engines: { paths: [] } }),
       );
 
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
 
       assert.ok(app.debug.calledWith('Number of engines: 0'));
@@ -228,7 +238,7 @@ describe('signalk-engine-hours plugin', function () {
         JSON.stringify(badData),
       );
 
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
 
       const msg = app.handleMessage.getCall(0).args[1];
@@ -238,8 +248,8 @@ describe('signalk-engine-hours plugin', function () {
   });
 
   describe('delta handling', function () {
-    beforeEach(function () {
-      plugin.start(defaultOptions);
+    beforeEach(async function () {
+      await start(defaultOptions);
     });
 
     it('should register a new engine on first delta without accruing time', function () {
@@ -293,9 +303,9 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(calls[0].args[1].updates[0].values[0].value, 0);
     });
 
-    it('should not accumulate time for non-"started" state values', function () {
+    it('should not accumulate time for non-"started" state values', async function () {
       plugin.stop();
-      plugin.start({ updateRate: 30, monitorPath: 'propulsion.*.state' });
+      await start({ updateRate: 30, monitorPath: 'propulsion.*.state' });
 
       deltaCallback(makeDelta('propulsion.port.state', 'started', ts(0)));
       deltaCallback(makeDelta('propulsion.port.state', 'started', ts(30)));
@@ -310,9 +320,9 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(lastMsg.updates[0].values[0].value, 60);
     });
 
-    it('should handle state-based monitoring (value = "started")', function () {
+    it('should handle state-based monitoring (value = "started")', async function () {
       plugin.stop();
-      plugin.start({ updateRate: 30, monitorPath: 'propulsion.*.state' });
+      await start({ updateRate: 30, monitorPath: 'propulsion.*.state' });
 
       deltaCallback(makeDelta('propulsion.port.state', 'started', ts(0)));
       deltaCallback(makeDelta('propulsion.port.state', 'started', ts(30)));
@@ -410,8 +420,8 @@ describe('signalk-engine-hours plugin', function () {
   });
 
   describe('subscription error handling', function () {
-    it('should log subscription errors via debug', function () {
-      plugin.start(defaultOptions);
+    it('should log subscription errors via debug', async function () {
+      await start(defaultOptions);
       errorCallback('test subscription error');
 
       assert.ok(app.debug.calledWith('Error: test subscription error'));
@@ -419,8 +429,8 @@ describe('signalk-engine-hours plugin', function () {
   });
 
   describe('meta publication', function () {
-    beforeEach(function () {
-      plugin.start(defaultOptions);
+    beforeEach(async function () {
+      await start(defaultOptions);
     });
 
     it('should publish meta with units on first report', function () {
@@ -477,7 +487,7 @@ describe('signalk-engine-hours plugin', function () {
 
   describe('persistence', function () {
     it('should write engines to disk after debounce', async function () {
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(60)));
 
@@ -498,7 +508,7 @@ describe('signalk-engine-hours plugin', function () {
     });
 
     it('should not leave temp files after write', async function () {
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100));
 
       plugin.stop();
@@ -513,7 +523,7 @@ describe('signalk-engine-hours plugin', function () {
       // Engine is running at stop time; saved with running:true in file.
       // On reload, running must be reset to false so the gap between
       // plugin stop and restart does not inflate the counter.
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(60)));
 
@@ -530,7 +540,7 @@ describe('signalk-engine-hours plugin', function () {
 
       // Restart plugin
       plugin = createPlugin(app);
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
 
       // First delta after restart — must NOT add 3600s of phantom time
@@ -544,7 +554,7 @@ describe('signalk-engine-hours plugin', function () {
     });
 
     it('should debounce multiple rapid updates into one write', async function () {
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
       deltaCallback(makeDelta('propulsion.main.revolutions', 200, ts(60)));
       deltaCallback(makeDelta('propulsion.main.revolutions', 300, ts(120)));
@@ -568,10 +578,10 @@ describe('signalk-engine-hours plugin', function () {
   describe('REST API', function () {
     let routes;
 
-    beforeEach(function () {
+    beforeEach(async function () {
       routes = {};
       const router = fakeRouter(routes);
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       plugin.registerWithRouter(router);
     });
 
@@ -580,14 +590,71 @@ describe('signalk-engine-hours plugin', function () {
       assert.ok(routes['PUT /hours']);
     });
 
-    it('GET /hours should return current engines data', function () {
+    it('never shows or publishes totals before the stored hours are in', async function () {
+      const main = 'propulsion.main.revolutions';
+      deltaCallback(makeDelta(main, 100, ts(0)));
+      deltaCallback(makeDelta(main, 100, ts(60)));
+      plugin.stop();
+      app.handleMessage.resetHistory();
+      plugin.start(defaultOptions);
+      deltaCallback(makeDelta(main, 100, ts(120)));
+      deltaCallback(makeDelta(main, 100, ts(180)));
+      const list = (route) =>
+        new Promise((json) => {
+          routes[route]({}, { json });
+        });
+      const [hours, { engines }] = await Promise.all([
+        list('GET /hours'),
+        list('GET /engines'),
+      ]);
+      assert.equal(hours.paths[0].runTime, 120);
+      assert.equal(engines[0].runTime, 120);
+      const totals = app.handleMessage
+        .getCalls()
+        .flatMap((c) => c.args[1].updates[0].values || [])
+        .filter((v) => v.path === 'propulsion.main.runTime')
+        .map((v) => v.value);
+      assert.deepEqual(totals, [120]);
+    });
+
+    it('leaves publishing to the next run if restarted during a save', async function () {
+      const main = 'propulsion.main.revolutions';
+      deltaCallback(makeDelta(main, 100, ts(0)));
+      deltaCallback(makeDelta(main, 100, ts(60)));
+      const saved = new Promise((send) => {
+        const res = { status: () => res, send };
+        routes['PUT /hours'](
+          { body: { paths: [{ path: main, runTime: 500, runTimeTrip: 5 }] } },
+          res,
+        );
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      plugin.stop();
+      plugin.start(defaultOptions);
+      deltaCallback(makeDelta(main, 100, ts(120)));
+      deltaCallback(makeDelta(main, 100, ts(180)));
+      app.handleMessage.resetHistory();
+      assert.equal(await saved, 'OK');
+      await new Promise((json) => {
+        routes['GET /engines']({}, { json });
+      });
+      const totals = app.handleMessage
+        .getCalls()
+        .flatMap((c) => c.args[1].updates[0].values || [])
+        .filter((v) => v.path === 'propulsion.main.runTime')
+        .map((v) => v.value);
+      assert.deepEqual(totals, [560]);
+    });
+
+    it('GET /hours should return current engines data', async function () {
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(60)));
 
       const res = {
         json: sinon.stub(),
       };
-      routes['GET /hours']({}, res);
+      await routes['GET /hours']({}, res);
 
       assert.ok(res.json.called);
       const data = res.json.getCall(0).args[0];
@@ -621,7 +688,7 @@ describe('signalk-engine-hours plugin', function () {
 
       // Verify GET returns updated data
       const getRes = { json: sinon.stub() };
-      routes['GET /hours']({}, getRes);
+      await routes['GET /hours']({}, getRes);
       const data = getRes.json.getCall(0).args[0];
       assert.equal(data.paths[0].runTime, 7200);
     });
@@ -737,7 +804,7 @@ describe('signalk-engine-hours plugin', function () {
       // Should still accept but replace with valid ISO timestamp
       assert.ok(res.status.calledWith(200));
       const getRes = { json: sinon.stub() };
-      routes['GET /hours']({}, getRes);
+      await routes['GET /hours']({}, getRes);
       const data = getRes.json.getCall(0).args[0];
       assert.ok(!Number.isNaN(Date.parse(data.paths[0].time)));
     });
@@ -763,7 +830,7 @@ describe('signalk-engine-hours plugin', function () {
       await new Promise((r) => setTimeout(r, 200));
 
       const getRes = { json: sinon.stub() };
-      routes['GET /hours']({}, getRes);
+      await routes['GET /hours']({}, getRes);
       const data = getRes.json.getCall(0).args[0];
       assert.equal(data.paths[0].malicious, undefined);
     });
@@ -799,29 +866,29 @@ describe('signalk-engine-hours plugin', function () {
   });
 
   describe('plugin.stop', function () {
-    it('should unsubscribe all subscriptions', function () {
-      plugin.start(defaultOptions);
+    it('should unsubscribe all subscriptions', async function () {
+      await start(defaultOptions);
       const unsub = app.subscriptionmanager.subscribe.getCall(0).args[1][0];
       plugin.stop();
       assert.ok(unsub.called);
     });
 
-    it('should reset engines to empty state', function () {
-      plugin.start(defaultOptions);
+    it('should reset engines to empty state', async function () {
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100));
       plugin.stop();
 
-      // GET /hours after stop should return empty
+      // An empty list could be sent back later and remove every engine
       const localRoutes = {};
       plugin.registerWithRouter(fakeRouter(localRoutes));
-      const res = { json: sinon.stub() };
-      localRoutes['GET /hours']({}, res);
-      const data = res.json.getCall(0).args[0];
-      assert.equal(data.paths.length, 0);
+      const res = { status: sinon.stub().returnsThis(), json: sinon.stub() };
+      await localRoutes['GET /hours']({}, res);
+      sinon.assert.calledWith(res.status, 503);
+      assert.equal(res.json.getCall(0).args[0].paths, undefined);
     });
 
     it('should flush pending writes before resetting', async function () {
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
       deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(60)));
       const flushed = plugin.stop();
@@ -835,14 +902,14 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(data.engines.paths[0].runTime, 60);
     });
 
-    it('should clear meta cache so meta is re-published on restart', function () {
-      plugin.start(defaultOptions);
+    it('should clear meta cache so meta is re-published on restart', async function () {
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100));
       plugin.stop();
+      app.handleMessage.resetHistory();
 
       // Restart
-      plugin.start(defaultOptions);
-      app.handleMessage.resetHistory();
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100));
 
       const metaCalls = app.handleMessage
@@ -851,8 +918,8 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(metaCalls.length, 1);
     });
 
-    it('should return a promise from stop', function () {
-      plugin.start(defaultOptions);
+    it('should return a promise from stop', async function () {
+      await start(defaultOptions);
       deltaCallback(makeDelta('propulsion.main.revolutions', 100));
       const result = plugin.stop();
       assert.ok(result && typeof result.then === 'function');
@@ -867,9 +934,9 @@ describe('signalk-engine-hours plugin', function () {
       plugin.registerWithRouter(fakeRouter(routes));
     }
 
-    function getEngines() {
+    async function getEngines() {
       const res = { json: sinon.stub() };
-      routes['GET /hours']({}, res);
+      await routes['GET /hours']({}, res);
       return res.json.getCall(0).args[0];
     }
 
@@ -888,25 +955,25 @@ describe('signalk-engine-hours plugin', function () {
     }
 
     describe('accrual clamping', function () {
-      beforeEach(function () {
+      beforeEach(async function () {
         // updateRate 60 -> max step is 3 sampling periods = 180s
-        plugin.start(defaultOptions);
+        await start(defaultOptions);
         registerRoutes();
       });
 
-      it('caps a long data gap so a dropout is not counted as runtime', function () {
+      it('caps a long data gap so a dropout is not counted as runtime', async function () {
         deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
         deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(3600)));
         // A 1-hour gap while "running" must clamp to 180s, not 3600s.
-        assert.equal(getEngines().paths[0].runTime, 180);
+        assert.equal((await getEngines()).paths[0].runTime, 180);
       });
 
-      it('never accrues negative time on a backward timestamp', function () {
+      it('never accrues negative time on a backward timestamp', async function () {
         deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
         deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(60)));
         deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(30)));
         // Backward step contributes 0, not a negative span.
-        assert.equal(getEngines().paths[0].runTime, 60);
+        assert.equal((await getEngines()).paths[0].runTime, 60);
       });
     });
 
@@ -936,36 +1003,36 @@ describe('signalk-engine-hours plugin', function () {
           JSON.stringify(existingData),
         );
 
-        plugin.start(defaultOptions);
+        await start(defaultOptions);
         await new Promise((r) => setTimeout(r, 100));
         registerRoutes();
 
-        const data = getEngines();
+        const data = await getEngines();
         assert.equal(data.paths.length, 1);
         assert.equal(data.paths[0].path, 'propulsion.main.revolutions');
       });
     });
 
     describe('live delta validation', function () {
-      beforeEach(function () {
-        plugin.start(defaultOptions);
+      beforeEach(async function () {
+        await start(defaultOptions);
         registerRoutes();
       });
 
-      it('ignores deltas whose path is not a valid propulsion path', function () {
+      it('ignores deltas whose path is not a valid propulsion path', async function () {
         deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
         deltaCallback(makeDelta('not a valid path', 100, ts(0)));
         deltaCallback(makeDelta('<img src=x onerror=alert(1)>', 100, ts(0)));
 
-        const data = getEngines();
+        const data = await getEngines();
         assert.equal(data.paths.length, 1);
         assert.equal(data.paths[0].path, 'propulsion.main.revolutions');
       });
     });
 
     describe('PUT /hours authorization', function () {
-      beforeEach(function () {
-        plugin.start(defaultOptions);
+      beforeEach(async function () {
+        await start(defaultOptions);
         registerRoutes();
       });
 
@@ -993,8 +1060,8 @@ describe('signalk-engine-hours plugin', function () {
     });
 
     describe('PUT /hours payload limits', function () {
-      beforeEach(function () {
-        plugin.start(defaultOptions);
+      beforeEach(async function () {
+        await start(defaultOptions);
         registerRoutes();
       });
 
@@ -1072,8 +1139,8 @@ describe('signalk-engine-hours plugin', function () {
       deltaCallback(makeDelta(MAIN, 0, ts(offsetSec)));
     }
 
-    it('re-reports unchanged values every 12h by default', function () {
-      plugin.start({ monitorPath: 'propulsion.*.revolutions' });
+    it('re-reports unchanged values every 12h by default', async function () {
+      await start({ monitorPath: 'propulsion.*.revolutions' });
       stopEngineAt(60);
       const before = valueReports().length;
       // Repeated "stopped" deltas don't change anything -> no report.
@@ -1093,8 +1160,8 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(valueReports().length, before + 2);
     });
 
-    it('resets the timer whenever values are reported on change', function () {
-      plugin.start({ ...defaultOptions, minReportInterval: 1 });
+    it('resets the timer whenever values are reported on change', async function () {
+      await start({ ...defaultOptions, minReportInterval: 1 });
       stopEngineAt(60);
       const before = valueReports().length;
       clock.tick(HOUR / 2);
@@ -1106,24 +1173,24 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(valueReports().length, before + 2);
     });
 
-    it('honours a custom interval and 0 disables it', function () {
-      plugin.start({ ...defaultOptions, minReportInterval: 0 });
+    it('honours a custom interval and 0 disables it', async function () {
+      await start({ ...defaultOptions, minReportInterval: 0 });
       stopEngineAt(60);
       const before = valueReports().length;
       clock.tick(30 * 24 * HOUR);
       assert.equal(valueReports().length, before);
     });
 
-    it('falls back to the default for invalid values', function () {
-      plugin.start({ ...defaultOptions, minReportInterval: -5 });
+    it('falls back to the default for invalid values', async function () {
+      await start({ ...defaultOptions, minReportInterval: -5 });
       stopEngineAt(60);
       const before = valueReports().length;
       clock.tick(12 * HOUR);
       assert.equal(valueReports().length, before + 1);
     });
 
-    it('caps very large intervals so the timer cannot overflow', function () {
-      plugin.start({ ...defaultOptions, minReportInterval: 1e9 });
+    it('caps very large intervals so the timer cannot overflow', async function () {
+      await start({ ...defaultOptions, minReportInterval: 1e9 });
       stopEngineAt(60);
       const before = valueReports().length;
       clock.tick(1000);
@@ -1132,8 +1199,8 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal(valueReports().length, before + 1);
     });
 
-    it('stops periodic reports after plugin.stop', function () {
-      plugin.start(defaultOptions);
+    it('stops periodic reports after plugin.stop', async function () {
+      await start(defaultOptions);
       stopEngineAt(60);
       plugin.stop();
       const before = app.handleMessage.callCount;
@@ -1144,7 +1211,7 @@ describe('signalk-engine-hours plugin', function () {
     it('publishes PUT edits immediately and drops removed engines', async function () {
       const routes = {};
       plugin.registerWithRouter(fakeRouter(routes));
-      plugin.start({ ...defaultOptions, minReportInterval: 1 });
+      await start({ ...defaultOptions, minReportInterval: 1 });
       stopEngineAt(60);
       deltaCallback(makeDelta('propulsion.port.revolutions', 0, ts(60)));
       let answered;
@@ -1173,7 +1240,7 @@ describe('signalk-engine-hours plugin', function () {
       // while the stored time used for accrual is kept as sent.
       assert.equal(putReport.timestamp, new Date().toISOString());
       const getRes = { json: sinon.stub() };
-      routes['GET /hours']({}, getRes);
+      await routes['GET /hours']({}, getRes);
       assert.equal(getRes.json.getCall(0).args[0].paths[0].time, staleTime);
 
       const before = after.length;
@@ -1188,10 +1255,10 @@ describe('signalk-engine-hours plugin', function () {
     const MAIN = 'propulsion.main.revolutions';
     let routes;
 
-    beforeEach(function () {
+    beforeEach(async function () {
       routes = {};
       plugin.registerWithRouter(fakeRouter(routes));
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
     });
 
     // Calls a route and resolves with { status, body } once it has answered.
@@ -1448,7 +1515,7 @@ describe('signalk-engine-hours plugin', function () {
         await call('PATCH /engines/:path', { path: MAIN, body: { name: 'A' } });
         const next = await tripId();
         await plugin.stop();
-        plugin.start(defaultOptions);
+        await start(defaultOptions);
         assert.equal(await trip(), 0);
         assert.equal(await tripId(), next);
         assert.equal((await undo(id)).body.undone, true);
@@ -1480,7 +1547,7 @@ describe('signalk-engine-hours plugin', function () {
         const data = JSON.parse(await fs.readFile(file));
         data.engines.paths[0].runTimeTrip = 1.7e308;
         await fs.writeFile(file, JSON.stringify(data));
-        plugin.start(defaultOptions);
+        await start(defaultOptions);
         assert.equal((await undo(id)).body.undone, false);
         assert.equal(await trip(), 1.7e308);
       });
@@ -1520,7 +1587,7 @@ describe('signalk-engine-hours plugin', function () {
 
       // Loads a copy of the plugin whose file writes the test controls, and
       // holds its first save until fail() is called.
-      beforeEach(function () {
+      beforeEach(async function () {
         clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         write = sinon.stub(fs, 'writeFile').callThrough();
         write.onFirstCall().returns(
@@ -1533,7 +1600,7 @@ describe('signalk-engine-hours plugin', function () {
         plugin = require('../index')(app);
         routes = {};
         plugin.registerWithRouter(fakeRouter(routes));
-        plugin.start(defaultOptions);
+        await start(defaultOptions);
         run(MAIN, 60);
       });
 
@@ -1908,12 +1975,12 @@ describe('signalk-engine-hours plugin', function () {
       });
       assert.equal((await listed())[0].name, 'Volvo');
       await plugin.stop();
-      plugin.start(defaultOptions);
+      await start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
       assert.equal((await listed())[0].name, 'Volvo');
     });
 
-    it('declares access levels where the server supports them', function () {
+    it('declares access levels where the server supports them', async function () {
       const declared = {};
       const router = fakeRouter({});
       router.access = (level) =>
@@ -1940,15 +2007,15 @@ describe('signalk-engine-hours plugin', function () {
         path.join(tmpDir, 'engines.json'),
         JSON.stringify({ engines: { paths } }),
       );
-      plugin.start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
+      await start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
       await new Promise((r) => setTimeout(r, 100));
     }
 
-    function hours() {
+    async function hours() {
       const routes = {};
       plugin.registerWithRouter(fakeRouter(routes));
       const res = { json: sinon.stub() };
-      routes['GET /hours']({}, res);
+      await routes['GET /hours']({}, res);
       return res.json.firstCall.args[0].paths.map((p) => [p.path, p.runTime]);
     }
 
@@ -1958,7 +2025,7 @@ describe('signalk-engine-hours plugin', function () {
       ]);
       deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
       deltaCallback(makeDelta('propulsion.main.state', 'started', ts(60)));
-      assert.deepEqual(hours(), [['propulsion.main.state', 560]]);
+      assert.deepEqual(await hours(), [['propulsion.main.state', 560]]);
     });
 
     it('publishes only the monitored one of two entries', async function () {
@@ -2031,7 +2098,7 @@ describe('signalk-engine-hours plugin', function () {
       await removed;
       sinon.assert.calledWith(status, 500);
       assert.deepEqual(
-        hours(),
+        await hours(),
         paths.map((p) => [p.path, p.runTime]),
       );
       await fs.mkdir(tmpDir);
@@ -2059,10 +2126,10 @@ describe('signalk-engine-hours plugin', function () {
         );
       });
       await plugin.stop();
-      plugin.start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
+      await start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
       await new Promise((r) => setTimeout(r, 100));
       deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
-      assert.deepEqual(hours(), [
+      assert.deepEqual(await hours(), [
         ['propulsion.main.revolutions', 500],
         ['propulsion.main.state', 0],
       ]);
@@ -2077,7 +2144,7 @@ describe('signalk-engine-hours plugin', function () {
       plugin.stop();
       plugin.start(defaultOptions);
       await new Promise((r) => setTimeout(r, 100));
-      assert.deepEqual(hours(), [['propulsion.main.revolutions', 67]]);
+      assert.deepEqual(await hours(), [['propulsion.main.revolutions', 67]]);
     });
 
     it('carries over even if restarted before the file was read', async function () {
@@ -2102,7 +2169,7 @@ describe('signalk-engine-hours plugin', function () {
       plugin.stop();
       plugin.start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
       await new Promise((r) => setTimeout(r, 100));
-      assert.deepEqual(hours(), [['propulsion.main.state', 560]]);
+      assert.deepEqual(await hours(), [['propulsion.main.state', 560]]);
     });
 
     it('prefers an engine already stored under the new path', async function () {
@@ -2111,7 +2178,7 @@ describe('signalk-engine-hours plugin', function () {
         { path: 'propulsion.main.state', runTime: 7, runTimeTrip: 5 },
       ]);
       deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
-      assert.deepEqual(hours(), [
+      assert.deepEqual(await hours(), [
         ['propulsion.main.revolutions', 500],
         ['propulsion.main.state', 7],
       ]);
@@ -2152,7 +2219,7 @@ describe('signalk-engine-hours plugin', function () {
     );
     const routes = {};
     plugin.registerWithRouter(fakeRouter(routes));
-    plugin.start(defaultOptions);
+    await start(defaultOptions);
     const { engines } = await new Promise((resolve) => {
       routes['GET /engines']({}, { json: resolve });
     });
@@ -2166,7 +2233,7 @@ describe('signalk-engine-hours plugin', function () {
   it('answers even if something unexpected goes wrong', async function () {
     const routes = {};
     plugin.registerWithRouter(fakeRouter(routes));
-    plugin.start(defaultOptions);
+    await start(defaultOptions);
     deltaCallback(makeDelta('propulsion.main.revolutions', 0, ts(0)));
     const status = await new Promise((resolve) => {
       const res = {
@@ -2198,7 +2265,7 @@ describe('signalk-engine-hours plugin', function () {
     );
     const routes = {};
     plugin.registerWithRouter(fakeRouter(routes));
-    plugin.start(defaultOptions);
+    await start(defaultOptions);
     deltaCallback(makeDelta(main, 0, ts(0))); // before the stored hours are in
     const { engines } = await new Promise((resolve) => {
       routes['GET /engines']({}, { json: resolve });
@@ -2273,9 +2340,9 @@ describe('signalk-engine-hours plugin', function () {
       await stopped;
       assert.deepEqual(await stored(), [[MAIN, 560]]);
       assert.equal(app.handleMessage.called, false);
-      const res = { json: sinon.stub() };
-      routes['GET /hours']({}, res);
-      assert.deepEqual(res.json.firstCall.args[0].paths, []);
+      const res = { status: sinon.stub().returnsThis(), json: sinon.stub() };
+      await routes['GET /hours']({}, res);
+      sinon.assert.calledWith(res.status, 503);
       const refused = await new Promise((resolve) => {
         const put = {
           status(code) {
@@ -2299,7 +2366,7 @@ describe('signalk-engine-hours plugin', function () {
     delete require.cache[require.resolve('../index')];
     // eslint-disable-next-line global-require
     plugin = require('../index')(app);
-    plugin.start(defaultOptions);
+    await start(defaultOptions);
     await new Promise((r) => setTimeout(r, 100));
     deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
     const written = sinon.spy(fs, 'writeFile');
@@ -2314,7 +2381,7 @@ describe('signalk-engine-hours plugin', function () {
 
   it('tells the admin UI what it is doing', async function () {
     app.setPluginStatus = sinon.stub();
-    plugin.start(defaultOptions);
+    await start(defaultOptions);
     assert.match(app.setPluginStatus.lastCall.args[0], /^Waiting for engine/);
     deltaCallback(makeDelta('propulsion.main.revolutions', 1, ts(0)));
     assert.equal(

@@ -6,7 +6,7 @@ const TIMEOUT_MS = 10000;
 export class ApiError extends Error {
   constructor(kind, message) {
     super(message);
-    this.kind = kind; // 'offline' | 'denied' | 'missing' | 'invalid' | 'changed' | 'server'
+    this.kind = kind; // 'offline' | 'denied' | 'missing' | 'invalid' | 'changed' | 'stopped' | 'server'
   }
 }
 
@@ -47,6 +47,9 @@ async function request(url, method = 'GET', body = undefined) {
   }
   if (response.status === 409) {
     throw new ApiError('changed', 'It was changed on another device');
+  }
+  if (response.status === 503) {
+    throw new ApiError('stopped', 'Engine hours logging is off');
   }
   if (!response.ok) {
     throw new ApiError('server', 'The server couldn’t save or load the hours');
