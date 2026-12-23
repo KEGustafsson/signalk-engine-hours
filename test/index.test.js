@@ -1390,6 +1390,39 @@ describe('signalk-engine-hours plugin', function () {
         });
       });
 
+      it('is saved and answered even if publishing fails, which is retried', async function () {
+        run(MAIN, 60);
+        const id = await tripId();
+        app.setPluginStatus = sinon.stub().throws(new Error('busy'));
+        const clock = sinon.useFakeTimers({
+          now: baseMs,
+          toFake: ['setTimeout', 'clearTimeout'],
+        });
+        try {
+          app.handleMessage.throws(new Error('busy'));
+          assert.equal((await reset(id)).status, 200);
+          assert.equal(await trip(), 0);
+          app.handleMessage.resetBehavior();
+          app.handleMessage.resetHistory();
+          clock.tick(60 * 1000);
+          const { values } = app.handleMessage.lastCall.args[1].updates[0];
+          assert.equal(values[1].value, 0);
+        } finally {
+          clock.restore();
+        }
+      });
+
+      it('keeps the undo when PUT /hours leaves the trip as it is', async function () {
+        run(MAIN, 60);
+        const id = await tripId();
+        await reset(id);
+        const next = await tripId();
+        await put({ paths: [{ path: MAIN, runTime: 90, runTimeTrip: 0 }] });
+        assert.equal(await tripId(), next);
+        assert.equal((await undo(id)).body.undone, true);
+        assert.equal(await trip(), 60);
+      });
+
       it('lists the trip that was reset for a day', async function () {
         const clock = sinon.useFakeTimers({ now: baseMs, toFake: ['Date'] });
         try {
@@ -2047,6 +2080,31 @@ describe('signalk-engine-hours plugin', function () {
       assert.deepEqual(hours(), [['propulsion.main.revolutions', 67]]);
     });
 
+    it('carries over even if restarted before the file was read', async function () {
+      await fs.writeFile(
+        path.join(tmpDir, 'engines.json'),
+        JSON.stringify({
+          engines: {
+            paths: [
+              {
+                path: 'propulsion.main.revolutions',
+                runTime: 500,
+                runTimeTrip: 5,
+              },
+            ],
+            monitorPath: 'propulsion.*.revolutions',
+          },
+        }),
+      );
+      plugin.start(defaultOptions);
+      deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(0)));
+      deltaCallback(makeDelta('propulsion.main.revolutions', 100, ts(60)));
+      plugin.stop();
+      plugin.start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
+      await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual(hours(), [['propulsion.main.state', 560]]);
+    });
+
     it('prefers an engine already stored under the new path', async function () {
       await startWithStored([
         { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
@@ -2110,7 +2168,6 @@ describe('signalk-engine-hours plugin', function () {
     plugin.registerWithRouter(fakeRouter(routes));
     plugin.start(defaultOptions);
     deltaCallback(makeDelta('propulsion.main.revolutions', 0, ts(0)));
-    app.handleMessage.throws(new Error('unexpected'));
     const status = await new Promise((resolve) => {
       const res = {
         status(code) {
@@ -2119,13 +2176,13 @@ describe('signalk-engine-hours plugin', function () {
         },
         json() {},
       };
-      routes['PATCH /engines/:path'](
-        {
-          params: { path: 'propulsion.main.revolutions' },
-          body: { runTime: 5 },
+      const req = {
+        params: { path: 'propulsion.main.revolutions' },
+        get body() {
+          throw new Error('unexpected');
         },
-        res,
-      );
+      };
+      routes['POST /engines/:path/trip/reset'](req, res);
     });
     assert.equal(status, 500);
   });

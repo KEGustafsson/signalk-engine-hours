@@ -26,6 +26,8 @@ module.exports = function createPlugin(app) {
   // missed updates without counting a long data gap / forward clock jump as
   // continuous runtime.
   const MAX_STEP_PERIODS = 3;
+  // If the server doesn't take a report, try again after this long.
+  const RETRY_MS = 60 * 1000;
   // Default minimum report interval (hours). Values are otherwise only
   // published on change, so a stopped engine would go silent indefinitely.
   const DEFAULT_MIN_REPORT_HOURS = 12;
@@ -203,7 +205,9 @@ module.exports = function createPlugin(app) {
   }
 
   // Reads the stored engines, or returns null if the content makes no sense.
-  function parseStored(content) {
+  // `monitored` is the path of the run that loads them: by now, another run with
+  // other settings may have started.
+  function parseStored(content, monitored) {
     let data;
     try {
       data = JSON.parse(content);
@@ -241,13 +245,13 @@ module.exports = function createPlugin(app) {
           : new Date().toISOString(),
       }));
     // Only after switching: an engine that was removed must stay removed.
-    if (data.engines.monitorPath === monitorPath) return stored;
+    if (data.engines.monitorPath === monitored) return stored;
     // The user has switched between revolutions and state. Carry the engine's
     // hours over instead of starting again from zero, unless it already has an
     // entry of its own under the path that is monitored now.
     stored.forEach((engine) => {
       const match = engine.path.match(MONITORED_PATH);
-      const path = match && monitorPath.replace('*', match[1]);
+      const path = match && monitored.replace('*', match[1]);
       if (
         path &&
         MONITORED_PATH.test(path) &&
@@ -336,11 +340,16 @@ module.exports = function createPlugin(app) {
     const names = engines.paths.map(
       (engine) => engine.name || engine.path.split('.')[1],
     );
-    app.setPluginStatus(
-      names.length
-        ? `Logging hours for ${names.join(', ')}`
-        : `Waiting for engine data on ${monitorPath}`,
-    );
+    // Only for show, so a failure must not matter.
+    try {
+      app.setPluginStatus(
+        names.length
+          ? `Logging hours for ${names.join(', ')}`
+          : `Waiting for engine data on ${monitorPath}`,
+      );
+    } catch (err) {
+      app.debug(`Status not set: ${err.message}`);
+    }
   }
 
   // Resolves the minimum report interval option (hours) to milliseconds.
@@ -358,9 +367,9 @@ module.exports = function createPlugin(app) {
 
   // (Re)arms the periodic report for an engine. Every report resets the
   // timer, so values are re-sent only after a full quiet interval.
-  function armReportTimer(path) {
+  function armReportTimer(path, delay = minReportIntervalMs) {
     clearReportTimer(path);
-    if (!minReportIntervalMs) return;
+    if (!delay) return;
     const timer = setTimeout(() => {
       reportTimers.delete(path);
       const engine = engines.paths.find((item) => item.path === path);
@@ -368,7 +377,7 @@ module.exports = function createPlugin(app) {
         app.debug(`periodic report: ${path}`);
         reportData(engine, { stampNow: true });
       }
-    }, minReportIntervalMs);
+    }, delay);
     if (typeof timer.unref === 'function') timer.unref();
     reportTimers.set(path, timer);
   }
@@ -382,7 +391,7 @@ module.exports = function createPlugin(app) {
 
     // stampNow: publish with the current time instead of engine.time (the
     // last-running time), for re-sends and edits that are not new measurements.
-    reportData = function report(engine, { stampNow = false } = {}) {
+    const publish = (engine, stampNow) => {
       const matches = engine.path.match(/^propulsion\.([^.]+)\./);
       if (!matches) {
         app.debug(`Cannot extract engine name from path: ${engine.path}`);
@@ -443,6 +452,16 @@ module.exports = function createPlugin(app) {
       armReportTimer(engine.path);
     };
 
+    // The hours are counted and saved whether or not the server takes them.
+    reportData = function report(engine, { stampNow = false } = {}) {
+      try {
+        publish(engine, stampNow);
+      } catch (err) {
+        app.debug(`Publishing failed: ${err.message}`);
+        armReportTimer(engine.path, RETRY_MS);
+      }
+    };
+
     started = true;
     // This run's engines. After a stop, `engines` is a different object.
     const list = engines;
@@ -455,7 +474,7 @@ module.exports = function createPlugin(app) {
         return readFile(enginesFile, 'utf-8');
       })
       .then((content) => {
-        const stored = parseStored(content);
+        const stored = parseStored(content, list.monitorPath);
         unreadable = !stored;
         if (stored) mergeStored(list, stored);
       })
@@ -663,8 +682,8 @@ module.exports = function createPlugin(app) {
     function answerWhenSaved(saving, done, failed) {
       return saving.then(
         () => {
-          done();
           updateStatus();
+          done();
         },
         (err) => {
           app.debug(`Write error: ${err.message}`);
@@ -722,6 +741,7 @@ module.exports = function createPlugin(app) {
       changeTrip((engine, id, ended, res) => {
         if (ended) {
           // The same request again, repeated by a person, a browser or a proxy.
+          reportData(engine, { stampNow: true });
           res.json({ engine: describeEngine(engine) });
           return undefined;
         }
@@ -868,7 +888,10 @@ module.exports = function createPlugin(app) {
               // predate names don't send one: keep what is stored.
               edits.set(engine, {
                 runTime,
-                ...newTrip(runTimeTrip),
+                // The same trip value leaves the trip, and its undo, alone.
+                ...(runTimeTrip === engine.runTimeTrip
+                  ? {}
+                  : newTrip(runTimeTrip)),
                 revision: newId(),
                 ...('name' in p ? { name: sanitizeName(p.name) } : {}),
               });

@@ -301,6 +301,10 @@ async function refresh() {
 
 /* ---------- Actions ---------- */
 
+// The same engine can be stored twice: by its speed and by its state.
+const isTwinOf = (engine) => (card) =>
+  card.engine.id === engine.id && card.engine.path !== engine.path;
+
 const labelOf = (engine) => cards.get(engine.path)?.parts.name.textContent;
 
 // Puts a trip back that was reset, on top of what was counted since.
@@ -463,6 +467,11 @@ $('editor-remove').addEventListener('click', () => {
   $('remover-title').textContent = `Remove ${label}?`;
   $('remover-text').textContent =
     `This erases its ${duration(engine.runTime)} for good. If the engine reports again, it comes back starting from zero.`;
+  // The other entry takes over when the way engines are detected is switched.
+  if ([...cards.values()].some(isTwinOf(engine))) {
+    $('remover-text').textContent +=
+      ' Its other entry stays, and its hours are used if you change how the plugin detects engines.';
+  }
   $('remover-error').textContent = '';
   $('remover-confirm').disabled = false;
   $('remover').showModal();
