@@ -1195,7 +1195,20 @@ describe('signalk-engine-hours plugin', function () {
     });
 
     // Calls a route and resolves with { status, body } once it has answered.
-    function call(route, { path: enginePath, body } = {}) {
+    async function listed() {
+      const { engines } = await new Promise((json) => {
+        routes['GET /engines']({}, { json });
+      });
+      return JSON.parse(JSON.stringify(engines));
+    }
+
+    async function call(route, { path: enginePath, body, query } = {}) {
+      let sent = query || {};
+      // Edits name the revision shown, which these tests mostly don't care about.
+      if (!query && /^(PATCH|DELETE) \/engines\/:path$/.test(route)) {
+        const shown = (await listed()).find((e) => e.path === enginePath);
+        if (shown) sent = { revision: shown.revision };
+      }
       return new Promise((resolve) => {
         let status = 200;
         const res = {
@@ -1207,12 +1220,8 @@ describe('signalk-engine-hours plugin', function () {
             resolve({ status, body: JSON.parse(JSON.stringify(payload)) });
           },
         };
-        routes[route]({ params: { path: enginePath }, body }, res);
+        routes[route]({ params: { path: enginePath }, query: sent, body }, res);
       });
-    }
-
-    async function listed() {
-      return (await call('GET /engines')).body.engines;
     }
 
     function run(enginePath, seconds) {
@@ -1234,6 +1243,8 @@ describe('signalk-engine-hours plugin', function () {
           runTime: 60,
           runTimeTrip: 60,
           tripId: body.engines[0].tripId,
+          lastTrip: null,
+          revision: body.engines[0].revision,
           running: true,
           lastRun: ts(60),
         },
@@ -1352,6 +1363,24 @@ describe('signalk-engine-hours plugin', function () {
           }
           assert.equal(await trip(), before);
         });
+      });
+
+      it('lists the trip that was reset for a day', async function () {
+        const clock = sinon.useFakeTimers({ now: baseMs, toFake: ['Date'] });
+        try {
+          run(MAIN, 60);
+          const id = await tripId();
+          await reset(id);
+          const last = async () => (await listed())[0].lastTrip;
+          assert.deepEqual(await last(), { id, runTime: 60 });
+          clock.tick(24 * 3600 * 1000);
+          assert.equal(await last(), null);
+          await undo(id);
+          clock.setSystemTime(baseMs);
+          assert.equal(await last(), null);
+        } finally {
+          clock.restore();
+        }
       });
 
       it('still works after a rename and a restart', async function () {
@@ -1609,6 +1638,7 @@ describe('signalk-engine-hours plugin', function () {
           path: MAIN,
           body: { runTimeTrip: 0 },
         });
+        await settle();
         const bulk = legacyPut([{ path: MAIN, runTime: 5, runTimeTrip: 5 }]);
         await settle();
         const failFirst = fail;
@@ -1671,6 +1701,7 @@ describe('signalk-engine-hours plugin', function () {
           path: MAIN,
           body: { runTime: 5 },
         });
+        await settle();
         const ended = plugin.stop();
         plugin.start(defaultOptions);
         fail();
@@ -1759,6 +1790,38 @@ describe('signalk-engine-hours plugin', function () {
       const missing = await call('DELETE /engines/:path', { path: 'nope' });
       assert.equal(missing.status, 404);
       assert.equal((await listed())[0].runTime, 60);
+    });
+
+    it('refuses to edit or remove an engine that has changed since', async function () {
+      run(MAIN, 60);
+      const { revision } = (await listed())[0];
+      const edit = (sent, body = { name: 'B' }) =>
+        call('PATCH /engines/:path', { path: MAIN, query: sent, body });
+      const remove = (sent) =>
+        call('DELETE /engines/:path', { path: MAIN, query: sent });
+      assert.equal((await edit({})).status, 400);
+      assert.equal((await remove({})).status, 400);
+
+      // Counting and trip resets are no edits.
+      deltaCallback(makeDelta(MAIN, 100, ts(90)));
+      const { tripId } = (await listed())[0];
+      await call('POST /engines/:path/trip/reset', {
+        path: MAIN,
+        body: { tripId },
+      });
+      assert.equal((await edit({ revision }, { name: 'A' })).status, 200);
+      assert.equal((await edit({ revision })).status, 409);
+      assert.equal((await remove({ revision })).status, 409);
+
+      const latest = (await listed())[0];
+      await call('DELETE /engines/:path', { path: MAIN });
+      run(MAIN, 30);
+      const old = { revision: latest.revision };
+      assert.equal((await edit(old)).status, 409);
+      assert.equal((await remove(old)).status, 409);
+      const [engine] = await listed();
+      assert.equal(engine.name, null);
+      assert.equal(engine.runTime, 30);
     });
 
     it('removes one engine and leaves the others', async function () {
@@ -1857,7 +1920,12 @@ describe('signalk-engine-hours plugin', function () {
       await startWithStored([
         { path: 'propulsion.main.extra.state', runTime: 1, runTimeTrip: 1 },
         { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
-        { path: 'propulsion.main.state', runTime: 7, runTimeTrip: 5 },
+        {
+          path: 'propulsion.main.state',
+          runTime: 7,
+          runTimeTrip: 5,
+          revision: 'r',
+        },
       ]);
       const total = () =>
         app.handleMessage.lastCall.args[1].updates[0].values[0].value;
@@ -1865,7 +1933,10 @@ describe('signalk-engine-hours plugin', function () {
       plugin.registerWithRouter(fakeRouter(routes));
       await new Promise((resolve) => {
         routes['DELETE /engines/:path'](
-          { params: { path: 'propulsion.main.state' } },
+          {
+            params: { path: 'propulsion.main.state' },
+            query: { revision: 'r' },
+          },
           { json: resolve },
         );
       });
@@ -1874,28 +1945,81 @@ describe('signalk-engine-hours plugin', function () {
 
     it('keeps both entries when removing one fails', async function () {
       const paths = [
-        { path: 'propulsion.main.state', runTime: 7, runTimeTrip: 5 },
+        {
+          path: 'propulsion.main.state',
+          runTime: 7,
+          runTimeTrip: 5,
+          revision: 'r',
+        },
         { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
       ];
       await startWithStored(paths);
       await fs.rm(tmpDir, { recursive: true });
       const routes = {};
       plugin.registerWithRouter(fakeRouter(routes));
+      const status = sinon.stub();
       const removed = new Promise((resolve) => {
-        const res = { status: () => res, json: resolve };
+        const res = { status: status.returnsThis(), json: resolve };
         routes['DELETE /engines/:path'](
-          { params: { path: 'propulsion.main.state' } },
+          {
+            params: { path: 'propulsion.main.state' },
+            query: { revision: 'r' },
+          },
           res,
         );
       });
       await Promise.resolve();
       deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
       await removed;
+      sinon.assert.calledWith(status, 500);
       assert.deepEqual(
         hours(),
         paths.map((p) => [p.path, p.runTime]),
       );
       await fs.mkdir(tmpDir);
+    });
+
+    it('does not bring back an engine that was removed', async function () {
+      await startWithStored([
+        { path: 'propulsion.main.revolutions', runTime: 500, runTimeTrip: 5 },
+        {
+          path: 'propulsion.main.state',
+          runTime: 7,
+          runTimeTrip: 5,
+          revision: 'r',
+        },
+      ]);
+      const routes = {};
+      plugin.registerWithRouter(fakeRouter(routes));
+      await new Promise((json) => {
+        routes['DELETE /engines/:path'](
+          {
+            params: { path: 'propulsion.main.state' },
+            query: { revision: 'r' },
+          },
+          { json },
+        );
+      });
+      await plugin.stop();
+      plugin.start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
+      await new Promise((r) => setTimeout(r, 100));
+      deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
+      assert.deepEqual(hours(), [
+        ['propulsion.main.revolutions', 500],
+        ['propulsion.main.state', 0],
+      ]);
+    });
+
+    it('carries over even if restarted without waiting for the stop', async function () {
+      await startWithStored([
+        { path: 'propulsion.main.state', runTime: 7, runTimeTrip: 5 },
+      ]);
+      deltaCallback(makeDelta('propulsion.main.state', 'started', ts(0)));
+      deltaCallback(makeDelta('propulsion.main.state', 'started', ts(60)));
+      plugin.stop();
+      plugin.start(defaultOptions);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual(hours(), [['propulsion.main.revolutions', 67]]);
     });
 
     it('prefers an engine already stored under the new path', async function () {

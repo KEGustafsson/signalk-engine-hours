@@ -20,6 +20,8 @@ module.exports = function createPlugin(app) {
   // user switches between them (see parseStored).
   const MONITORED_PATH = /^propulsion\.([^.]+)\.(?:revolutions|state)$/;
   const MAX_NAME_LENGTH = 40;
+  // How long the web app offers to undo a trip reset.
+  const UNDO_MS = 24 * 3600 * 1000;
   // Accrual is capped at this many sampling periods to absorb a couple of
   // missed updates without counting a long data gap / forward clock jump as
   // continuous runtime.
@@ -125,7 +127,7 @@ module.exports = function createPlugin(app) {
       return next;
     };
     return queueSave(async () => {
-      await save({ paths: arrange(list.paths).map(edited) });
+      await save({ ...list, paths: arrange(list.paths).map(edited) });
       edits.forEach((values, engine) => Object.assign(engine, edited(engine)));
       list.paths = arrange(list.paths);
     });
@@ -173,21 +175,29 @@ module.exports = function createPlugin(app) {
     return name ? name.slice(0, MAX_NAME_LENGTH) : undefined;
   }
 
+  const newId = () => randomBytes(8).toString('hex');
+
   // Every trip has an id. A reset names the trip it ends, so a late or repeated
   // request can't end a newer one. Anything else that sets the trip counter
   // starts a new trip too.
   const newTrip = (runTimeTrip, lastTrip = null) => ({
     runTimeTrip,
-    tripId: randomBytes(8).toString('hex'),
-    lastTrip, // { id, runTime } of the trip a reset ended, for undo
+    tripId: newId(),
+    lastTrip, // { id, runTime, endedAt } of the trip a reset ended, for undo
   });
 
   function loadTrip(p) {
     const trip = newTrip(sanitizeNumber(p.runTimeTrip, 0));
     if (typeof p.tripId === 'string' && p.tripId) trip.tripId = p.tripId;
     const last = p.lastTrip;
-    if (last && typeof last.id === 'string' && isDuration(last.runTime)) {
-      trip.lastTrip = { id: last.id, runTime: last.runTime };
+    if (
+      last &&
+      typeof last.id === 'string' &&
+      isDuration(last.runTime) &&
+      Number.isFinite(Date.parse(last.endedAt))
+    ) {
+      const { id, runTime, endedAt } = last;
+      trip.lastTrip = { id, runTime, endedAt };
     }
     return trip;
   }
@@ -224,14 +234,17 @@ module.exports = function createPlugin(app) {
         name: sanitizeName(p.name),
         runTime: sanitizeNumber(p.runTime, 0),
         ...loadTrip(p),
+        revision: typeof p.revision === 'string' ? p.revision : newId(),
         running: false, // intentionally non-durable: prevents phantom time accrual across restarts
         time: Number.isFinite(Date.parse(p.time))
           ? p.time
           : new Date().toISOString(),
       }));
-    // The user may have switched between revolutions and state since. Carry the
-    // engine's hours over instead of starting again from zero, unless it already
-    // has an entry of its own under the path that is monitored now.
+    // Only after switching: an engine that was removed must stay removed.
+    if (data.engines.monitorPath === monitorPath) return stored;
+    // The user has switched between revolutions and state. Carry the engine's
+    // hours over instead of starting again from zero, unless it already has an
+    // entry of its own under the path that is monitored now.
     stored.forEach((engine) => {
       const match = engine.path.match(MONITORED_PATH);
       const path = match && monitorPath.replace('*', match[1]);
@@ -298,6 +311,7 @@ module.exports = function createPlugin(app) {
   }
 
   function describeEngine(engine) {
+    const now = Date.now();
     return {
       path: engine.path,
       id: engine.path.split('.')[1],
@@ -305,6 +319,12 @@ module.exports = function createPlugin(app) {
       runTime: engine.runTime,
       runTimeTrip: engine.runTimeTrip,
       tripId: engine.tripId,
+      // The trip that a recent reset ended, so anyone can still take it back.
+      lastTrip:
+        engine.lastTrip && now - Date.parse(engine.lastTrip.endedAt) < UNDO_MS
+          ? { id: engine.lastTrip.id, runTime: engine.lastTrip.runTime }
+          : null,
+      revision: engine.revision,
       running: isRunning(engine),
       lastRun: engine.runTime > 0 ? engine.time : null,
     };
@@ -426,6 +446,7 @@ module.exports = function createPlugin(app) {
     started = true;
     // This run's engines. After a stop, `engines` is a different object.
     const list = engines;
+    list.monitorPath = monitorPath;
     // A restart must not read the file before the previous run has saved it.
     loaded = stopped
       .catch(() => {})
@@ -502,6 +523,7 @@ module.exports = function createPlugin(app) {
                 path: v.path,
                 runTime: 0,
                 ...newTrip(0),
+                revision: newId(),
                 running: false,
                 time: new Date().toISOString(),
               };
@@ -710,7 +732,11 @@ module.exports = function createPlugin(app) {
         return saveEngine(
           res,
           engine,
-          newTrip(0, { id, runTime: engine.runTimeTrip }),
+          newTrip(0, {
+            id,
+            runTime: engine.runTimeTrip,
+            endedAt: new Date().toISOString(),
+          }),
         );
       }),
     );
@@ -733,11 +759,29 @@ module.exports = function createPlugin(app) {
       }),
     );
 
+    // For edits by administrators. Each one names the revision of the engine that
+    // the person was looking at. It is refused if somebody has edited the engine
+    // since, or removed it and it reported again.
+    function changeRevision(handler) {
+      return changeEngine((engine, req, res) => {
+        const revision = req.query && req.query.revision;
+        if (typeof revision !== 'string' || !revision) {
+          res.status(400).json({ message: 'Send the revision' });
+          return undefined;
+        }
+        if (revision !== engine.revision) {
+          res.status(409).json({ message: 'The engine has changed' });
+          return undefined;
+        }
+        return handler(engine, req, res);
+      });
+    }
+
     // Changes only the fields that are sent, so an edit never rolls back hours
     // that accrued on other counters or engines in the meantime.
     router.patch(
       '/engines/:path',
-      changeEngine((engine, req, res) => {
+      changeRevision((engine, req, res) => {
         const body = req.body || {};
         const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
         const counters = ['runTime', 'runTimeTrip'].filter(has);
@@ -751,7 +795,7 @@ module.exports = function createPlugin(app) {
           res.status(400).json({ message: 'Invalid engine data' });
           return undefined;
         }
-        const changes = {};
+        const changes = { revision: newId() };
         if (has('name')) changes.name = sanitizeName(body.name);
         if (has('runTime')) changes.runTime = body.runTime;
         if (has('runTimeTrip')) {
@@ -763,7 +807,7 @@ module.exports = function createPlugin(app) {
 
     router.delete(
       '/engines/:path',
-      changeEngine((engine, req, res) => {
+      changeRevision((engine, req, res) => {
         const without = (paths) => paths.filter((item) => item !== engine);
         return answerWhenSaved(
           saveChange(new Map(), without),
@@ -824,6 +868,7 @@ module.exports = function createPlugin(app) {
               edits.set(engine, {
                 runTime,
                 ...newTrip(runTimeTrip),
+                revision: newId(),
                 ...('name' in p ? { name: sanitizeName(p.name) } : {}),
               });
             } else {
@@ -832,6 +877,7 @@ module.exports = function createPlugin(app) {
                 name: sanitizeName(p.name),
                 runTime,
                 ...newTrip(runTimeTrip),
+                revision: newId(),
                 running: false,
                 time: Number.isFinite(Date.parse(p.time))
                   ? p.time

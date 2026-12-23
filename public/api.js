@@ -67,9 +67,12 @@ export const resetTripHours = (path, tripId) =>
   request(`${engineUrl(path)}/trip/reset`, 'POST', { tripId });
 export const undoTripReset = (path, tripId) =>
   request(`${engineUrl(path)}/trip/undo`, 'POST', { tripId });
-export const updateEngine = (path, changes) =>
-  request(engineUrl(path), 'PATCH', changes);
-export const removeEngine = (path) => request(engineUrl(path), 'DELETE');
+// Edits name the revision that was on screen, so they can't change a newer one.
+const revisionUrl = ({ path, revision }) =>
+  `${engineUrl(path)}?revision=${encodeURIComponent(revision)}`;
+export const updateEngine = (engine, changes) =>
+  request(revisionUrl(engine), 'PATCH', changes);
+export const removeEngine = (engine) => request(revisionUrl(engine), 'DELETE');
 
 // What the signed-in person may do. The server enforces it; the page only uses
 // this to avoid offering buttons that would be refused.

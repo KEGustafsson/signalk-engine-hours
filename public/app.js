@@ -19,7 +19,6 @@ import {
 const REFRESH_MS = 5000;
 const UNDO_MS = 10000;
 const MESSAGE_MS = 5000;
-const LOST_MS = 60000; // time to reconnect and undo
 const PLUGIN_SETTINGS =
   '/admin/#/serverConfiguration/plugins/signalk-engine-hours';
 
@@ -95,13 +94,13 @@ function hideToast() {
   undoAction = null;
 }
 
-function showToast(text, undo = null, time = undo ? UNDO_MS : MESSAGE_MS) {
+function showToast(text, undo = null) {
   clearTimeout(toastTimer);
   undoAction = undo;
   $('toast-text').textContent = text;
   $('toast-undo').hidden = !undo;
   $('toast').hidden = false;
-  toastTimer = setTimeout(hideToast, time);
+  toastTimer = setTimeout(hideToast, undo ? UNDO_MS : MESSAGE_MS);
 }
 
 /* ---------- Engine cards ---------- */
@@ -126,6 +125,7 @@ function createCard(path) {
         'tenth',
         'exact',
         'trip',
+        'undo',
         'reset',
         'last',
         'edit',
@@ -133,6 +133,10 @@ function createCard(path) {
     ),
   };
   card.parts.reset.addEventListener('click', () => resetTrip(card.engine));
+  card.parts.undo.addEventListener('click', () => {
+    const { lastTrip } = card.engine;
+    runUndo(() => undoReset(path, lastTrip.id));
+  });
   card.parts.edit.addEventListener('click', () => openEditor(card.engine));
   cards.set(path, card);
   return card;
@@ -163,6 +167,11 @@ function renderCard(engine, label) {
   else if (engine.lastRun) last = `Last ran ${ago(engine.lastRun)}`;
   setText(parts.last, last);
 
+  const { lastTrip } = engine;
+  parts.undo.hidden = !access.trip || !lastTrip;
+  if (lastTrip) {
+    setText(parts.undo, `Undo reset of ${duration(lastTrip.runTime)}`);
+  }
   parts.reset.hidden = !access.trip;
   parts.reset.disabled = engine.runTimeTrip === 0 || resetting.has(engine.path);
   parts.reset.setAttribute('aria-label', `Reset trip hours for ${label}`);
@@ -281,50 +290,46 @@ async function refresh() {
 
 const labelOf = (engine) => cards.get(engine.path)?.parts.name.textContent;
 
-async function resetTrip(engine) {
-  const { tripId } = engine;
-  if (resetting.has(engine.path)) return;
-  const label = labelOf(engine);
-  const button = cards.get(engine.path).parts.reset;
-  // The server knows whether this reset happened and what the trip was.
-  const undo = async () =>
-    (await undoTripReset(engine.path, tripId)).undone
-      ? 'Trip hours restored'
-      : 'Nothing to undo. The trip wasn’t reset, or was changed since.';
-  // A second tap would find an empty trip and spoil the undo.
-  resetting.add(engine.path);
-  button.disabled = true;
-  try {
-    await resetTripHours(engine.path, tripId);
-    showToast(`${label} trip reset`, undo);
-  } catch (error) {
-    if (error.kind === 'offline') {
-      // It may have been reset all the same. Offer to put the trip back.
-      showToast(
-        `No answer from the server. ${label} trip was ${editableHours(engine.runTimeTrip)} h.`,
-        undo,
-        LOST_MS,
-      );
-    } else {
-      showToast(`Trip not reset. ${error.message}.`);
-    }
-    button.disabled = false;
-  }
-  resetting.delete(engine.path);
-  refresh();
-}
+// Puts a trip back that was reset, on top of what was counted since.
+const undoReset = async (path, tripId) =>
+  (await undoTripReset(path, tripId)).undone
+    ? 'Trip hours restored'
+    : 'Nothing to undo. The trip was changed since.';
 
-$('toast-undo').addEventListener('click', async () => {
-  const undo = undoAction;
-  hideToast();
-  if (!undo) return;
+async function runUndo(undo) {
   try {
     showToast(await undo());
   } catch (error) {
     showToast(`Couldn’t undo. ${error.message}.`);
   }
   refresh();
+}
+
+$('toast-undo').addEventListener('click', () => {
+  const undo = undoAction;
+  hideToast();
+  if (undo) runUndo(undo);
 });
+
+async function resetTrip({ path, tripId }) {
+  if (resetting.has(path)) return;
+  const label = labelOf({ path });
+  resetting.add(path);
+  cards.get(path).parts.reset.disabled = true;
+  try {
+    await resetTripHours(path, tripId);
+    showToast(`${label} trip reset`, () => undoReset(path, tripId));
+  } catch (error) {
+    showToast(
+      error.kind === 'offline'
+        ? // It may have worked. If so, the card shows that and offers to undo it.
+          `No answer from the server. Check the ${label} trip once it’s back.`
+        : `Trip not reset. ${error.message}.`,
+    );
+  }
+  resetting.delete(path);
+  refresh();
+}
 
 /* ---------- Edit dialog ---------- */
 
@@ -343,7 +348,12 @@ async function submitDialog({ name, isOpen, send, done, failed }) {
     showToast(done);
     refresh();
   } catch (error) {
-    const problem = `${failed}. ${error.message}.`;
+    let problem = `${failed}. ${error.message}.`;
+    if (error.kind === 'offline') {
+      problem = 'No answer from the server, so it may or may not have worked.';
+    } else if (error.kind === 'changed' && isOpen()) {
+      problem += ' Close this and open it again to see the latest.';
+    }
     if (isOpen()) $(`${name}-error`).textContent = problem;
     else showToast(problem);
   } finally {
@@ -421,7 +431,7 @@ $('editor').addEventListener('submit', async (event) => {
   await submitDialog({
     name: 'editor',
     isOpen: () => editing === session,
-    send: () => updateEngine(engine.path, changes),
+    send: () => updateEngine(engine, changes),
     done: `${name || label} saved`,
     failed: 'Not saved',
   });
@@ -449,7 +459,7 @@ $('remover').addEventListener('submit', async (event) => {
   await submitDialog({
     name: 'remover',
     isOpen: () => removing === session,
-    send: () => removeEngine(session.engine.path),
+    send: () => removeEngine(session.engine),
     done: `${session.label} removed`,
     failed: 'Not removed',
   });
