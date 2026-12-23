@@ -123,9 +123,11 @@ module.exports = function createPlugin(app) {
         writeTimer = null;
         if (writeDirty) {
           writeDirty = false;
-          writeToPersistentStore(engines).catch((err) =>
-            app.debug(`Write error: ${err.message}`),
-          );
+          writeToPersistentStore(engines).catch((err) => {
+            app.debug(`Write error: ${err.message}`);
+            // The engine may be off by now, and the power may go next.
+            scheduleDebouncedWrite();
+          });
         }
       }, 5000);
     }

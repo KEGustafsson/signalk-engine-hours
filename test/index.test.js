@@ -1661,6 +1661,18 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal(write.callCount, 2);
       });
 
+      it('tries a failed routine save again although nothing changes', async function () {
+        write.resetBehavior();
+        write.rejects(new Error('disk full'));
+        deltaCallback(makeDelta(MAIN, 0, ts(90)));
+        clock.tick(5000);
+        await settle();
+        write.resetBehavior();
+        write.callThrough();
+        clock.tick(5000);
+        assert.deepEqual(await stored(), [90, 90]);
+      });
+
       it('leaves an engine alone when removing it fails', async function () {
         const removal = call('DELETE /engines/:path', { path: MAIN });
         await settle();
