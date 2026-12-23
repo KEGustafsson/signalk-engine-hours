@@ -111,31 +111,6 @@ module.exports = function createPlugin(app) {
     return queueSave(() => save(data));
   }
 
-  // Saves a change to the engines first and applies it once that worked, so a
-  // change that can't be saved never shows anywhere. `edits` maps an engine to
-  // its new values, `arrange` returns the new list. Time that engines count while
-  // the save is pending is added to the values they get.
-  function saveChange(edits, arrange = (paths) => paths) {
-    const list = engines;
-    const start = new Map(
-      Array.from(edits.keys(), (engine) => [engine, { ...engine }]),
-    );
-    const edited = (engine) => {
-      const next = { ...engine, ...edits.get(engine) };
-      ['runTime', 'runTimeTrip'].forEach((key) => {
-        if (edits.has(engine) && key in edits.get(engine)) {
-          next[key] += engine[key] - start.get(engine)[key];
-        }
-      });
-      return next;
-    };
-    return queueSave(async () => {
-      await save({ ...list, paths: arrange(list.paths).map(edited) });
-      edits.forEach((values, engine) => Object.assign(engine, edited(engine)));
-      list.paths = arrange(list.paths);
-    });
-  }
-
   function scheduleDebouncedWrite() {
     if (!started) return; // stopped: `engines` is empty now
     writeDirty = true;
@@ -205,7 +180,8 @@ module.exports = function createPlugin(app) {
     return trip;
   }
 
-  // Reads the stored engines, or returns null if the content makes no sense.
+  // Reads the stored engines, and whether the file is to be saved again to name
+  // the path. Returns null if the content makes no sense.
   // `monitored` is the path of the run that loads them: by now, another run with
   // other settings may have started.
   function parseStored(content, monitored) {
@@ -245,8 +221,12 @@ module.exports = function createPlugin(app) {
           ? p.time
           : new Date().toISOString(),
       }));
-    // Only after switching: an engine that was removed must stay removed.
-    if (data.engines.monitorPath === monitored) return stored;
+    // Only after switching: an engine that was removed must stay removed. Files
+    // from before 1.8 don't say what was monitored, so nothing is known to have
+    // changed. The path is added to the file right after loading.
+    const { monitorPath: last = monitored } = data.engines;
+    const outdated = data.engines.monitorPath !== monitored;
+    if (last === monitored) return { stored, outdated };
     // The user has switched between revolutions and state. Carry the engine's
     // hours over instead of starting again from zero, unless it already has an
     // entry of its own under the path that is monitored now.
@@ -262,7 +242,7 @@ module.exports = function createPlugin(app) {
         Object.assign(engine, { path });
       }
     });
-    return stored;
+    return { stored, outdated };
   }
 
   // Adds the time one entry counted to another entry for the same engine.
@@ -290,6 +270,53 @@ module.exports = function createPlugin(app) {
         ...stored,
         ...live.filter((item) => !stored.some((e) => e.path === item.path)),
       ],
+    });
+  }
+
+  // Shaped like a loaded engine.
+  function newEngine(path) {
+    return {
+      path,
+      runTime: 0,
+      ...newTrip(0),
+      revision: newId(),
+      running: false,
+      time: new Date().toISOString(),
+    };
+  }
+
+  // Saves a change to the engines first and applies it once that worked, so a
+  // change that can't be saved never shows anywhere. `edits` maps an engine to
+  // its new values, `arrange` returns the new list. Time that engines count while
+  // the save is pending is added to the values they get.
+  function saveChange(edits, arrange = (paths) => paths) {
+    const list = engines;
+    const start = new Map(list.paths.map((engine) => [engine, { ...engine }]));
+    const edited = (engine) => {
+      const next = { ...engine, ...edits.get(engine) };
+      ['runTime', 'runTimeTrip'].forEach((key) => {
+        if (edits.has(engine) && key in edits.get(engine)) {
+          next[key] += engine[key] - start.get(engine)[key];
+        }
+      });
+      return next;
+    };
+    return queueSave(async () => {
+      await save({ ...list, paths: arrange(list.paths).map(edited) });
+      edits.forEach((values, engine) => Object.assign(engine, edited(engine)));
+      const before = list.paths;
+      list.paths = arrange(before);
+      // An engine that ran on while it was being removed is back, from zero.
+      before.forEach((engine) => {
+        if (list.paths.some((item) => item.path === engine.path)) return;
+        const from = start.get(engine);
+        if (!from || engine.runTime <= from.runTime) return;
+        const seconds = engine.runTime - from.runTime;
+        const back = newEngine(engine.path);
+        addCounted(back, engine, seconds, seconds);
+        list.paths.push(back);
+        if (engines === list) scheduleDebouncedWrite();
+      });
     });
   }
 
@@ -469,6 +496,7 @@ module.exports = function createPlugin(app) {
     // This run's engines. After a stop, `engines` is a different object.
     const list = engines;
     list.monitorPath = monitorPath;
+    let outdated = false; // the file doesn't name this path yet
     // A restart must not read the file before the previous run has saved it.
     loaded = stopped
       .catch(() => {})
@@ -477,9 +505,11 @@ module.exports = function createPlugin(app) {
         return readFile(enginesFile, 'utf-8');
       })
       .then((content) => {
-        const stored = parseStored(content, list.monitorPath);
-        unreadable = !stored;
-        if (stored) mergeStored(list, stored);
+        const file = parseStored(content, list.monitorPath);
+        unreadable = !file;
+        if (!file) return;
+        mergeStored(list, file.stored);
+        outdated = file.outdated;
       })
       .catch((error) => {
         if (error.code === 'ENOENT') {
@@ -494,8 +524,11 @@ module.exports = function createPlugin(app) {
         ready = true;
         app.debug(`Number of engines: ${list.paths.length}`);
         app.debug(JSON.stringify(list.paths));
-        list.paths.forEach((engine) => reportData(engine));
+        // Stamped with now, like every re-send. The hours may have been edited
+        // while the plugin was restarting.
+        list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
         updateStatus();
+        if (outdated) scheduleDebouncedWrite();
       });
     // Nothing is saved or changed until the stored hours are in.
     writePromise = loaded;
@@ -539,17 +572,7 @@ module.exports = function createPlugin(app) {
             if (!engine) {
               app.debug('new engine');
               isNew = true;
-              // Shape new engines like loaded ones (default running/time).
-              // sanitizeNumber is omitted here: the counters start at literal 0
-              // and only ever grow by the clamped, finite elapsedSeconds below.
-              engine = {
-                path: v.path,
-                runTime: 0,
-                ...newTrip(0),
-                revision: newId(),
-                running: false,
-                time: new Date().toISOString(),
-              };
+              engine = newEngine(v.path);
               engines.paths.push(engine);
             }
 

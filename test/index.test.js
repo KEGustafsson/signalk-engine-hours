@@ -1718,6 +1718,27 @@ describe('signalk-engine-hours plugin', function () {
         );
       });
 
+      it('keeps what an engine counted while it was being removed', async function () {
+        const until = {};
+        write.resetBehavior();
+        write.callsFake(async (...args) => {
+          await new Promise((resolve) => {
+            until.saved = resolve;
+          });
+          return write.wrappedMethod.apply(fs, args);
+        });
+        const removal = call('DELETE /engines/:path', { path: MAIN });
+        await settle();
+        deltaCallback(makeDelta(MAIN, 100, ts(90)));
+        until.saved();
+        assert.equal((await removal).status, 200);
+        const [engine] = await listed();
+        assert.equal(engine.runTime, 30);
+        assert.equal(engine.running, true);
+        write.resetBehavior();
+        write.callThrough();
+      });
+
       it('keeps the hours when the plugin stops meanwhile', async function () {
         const reset = call('PATCH /engines/:path', {
           path: MAIN,
@@ -2005,7 +2026,9 @@ describe('signalk-engine-hours plugin', function () {
     async function startWithStored(paths) {
       await fs.writeFile(
         path.join(tmpDir, 'engines.json'),
-        JSON.stringify({ engines: { paths } }),
+        JSON.stringify({
+          engines: { paths, monitorPath: 'propulsion.*.revolutions' },
+        }),
       );
       await start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
       await new Promise((r) => setTimeout(r, 100));
@@ -2102,6 +2125,24 @@ describe('signalk-engine-hours plugin', function () {
         paths.map((p) => [p.path, p.runTime]),
       );
       await fs.mkdir(tmpDir);
+    });
+
+    it('leaves files from older versions as they are, but adds the path', async function () {
+      const file = path.join(tmpDir, 'engines.json');
+      const paths = [
+        { path: 'propulsion.main.state', runTime: 500, runTimeTrip: 5 },
+      ];
+      await fs.writeFile(file, JSON.stringify({ engines: { paths } }));
+      // Two runs without any engine data, then a switch.
+      await start(defaultOptions);
+      assert.deepEqual(await hours(), [['propulsion.main.state', 500]]);
+      await plugin.stop();
+      const { engines } = JSON.parse(await fs.readFile(file));
+      assert.equal(engines.monitorPath, 'propulsion.*.revolutions');
+      await start({ updateRate: 60, monitorPath: 'propulsion.*.state' });
+      await plugin.stop();
+      await start(defaultOptions);
+      assert.deepEqual(await hours(), [['propulsion.main.revolutions', 500]]);
     });
 
     it('does not bring back an engine that was removed', async function () {
