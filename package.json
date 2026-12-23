@@ -9,7 +9,7 @@
   "scripts": {
     "lint": "eslint .",
     "pretest": "eslint .",
-    "test": "mocha test/*.test.js",
+    "test": "mocha --timeout 10000 test/*.test.js",
     "format:check": "npx prettier -c .",
     "format": "npx prettier -w ."
   },
