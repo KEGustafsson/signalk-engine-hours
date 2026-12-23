@@ -158,7 +158,9 @@ function createCard(path) {
   card.parts.edit.addEventListener('click', () => openEditor(card.engine));
   card.parts.unremove.addEventListener('click', () => {
     const { engine } = card;
-    runUndo(unremoveKey(path), () => putBack(engine, engine.removedService));
+    runUndo(unremoveKey(path), () =>
+      putBack(engine, engine.removedService, engine.removedService.removalId),
+    );
   });
   card.parts.add.addEventListener('click', () =>
     openServiceEditor(card.engine),
@@ -444,10 +446,10 @@ async function undoDone(engine, { id, name }, doneId) {
 
 const unremoveKey = (path) => `${path} removed`;
 
-async function putBack(engine, { id, name }) {
+async function putBack(engine, { id, name }, removalId) {
   const owner = await ownerNow(
     engine,
-    ({ removedService }) => removedService?.id === id,
+    ({ removedService }) => removedService?.removalId === removalId,
   );
   await restoreService(owner, id);
   return `${name} reminder restored`;
@@ -827,9 +829,11 @@ $('service-editor-remove').addEventListener('click', async () => {
     name: 'service-editor',
     isOpen: () => serviceEdit === session,
     send: () => removeService(engine, service.id),
-    done: ({ engine: latest }) =>
+    done: ({ engine: latest, removalId }) =>
       showToast(`${service.name} reminder removed`, () =>
-        runUndo(unremoveKey(engine.path), () => putBack(latest, service)),
+        runUndo(unremoveKey(engine.path), () =>
+          putBack(latest, service, removalId),
+        ),
       ),
     failed: 'Not removed',
   });

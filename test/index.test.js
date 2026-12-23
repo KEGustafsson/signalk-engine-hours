@@ -2551,10 +2551,12 @@ describe('signalk-engine-hours plugin', function () {
         const { services } = (await listed())[0];
         assert.equal((await restore()).status, 404);
 
-        const { revision, removedService } = (await remove()).body.engine;
+        const { removalId, engine } = (await remove()).body;
+        const { revision, removedService } = engine;
         assert.deepEqual(removedService, {
           id: service,
           name: 'Oil and filter',
+          removalId,
         });
         await plugin.stop();
         await start(defaultOptions);
@@ -2564,6 +2566,8 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal((await listed())[0].removedService, null);
         assert.equal((await restore({ revision })).status, 409); // outdated
         assert.equal((await restore()).status, 404); // done already
+        assert.notEqual((await remove()).body.removalId, removalId);
+        await restore();
         assert.equal((await undoFinish(doneId)).body.undone, true);
       });
 
@@ -2735,15 +2739,20 @@ describe('signalk-engine-hours plugin', function () {
               body: { name, everyHours: 10, done: { runTime: 3600 } },
             });
           await add(OTHER, 'Oil');
-          await call(`DELETE ${SERVICES}/:service`, {
+          const removal = await call(`DELETE ${SERVICES}/:service`, {
             path: OTHER,
             service: 'oil',
           });
+          const { removalId } = removal.body;
           run(MAIN, 60);
           await new Promise((r) => setTimeout(r, 50));
           const [from, to] = await listed();
           assert.equal(from.removedService, null);
-          assert.deepEqual(to.removedService, { id: 'oil', name: 'Oil' });
+          assert.deepEqual(to.removedService, {
+            id: 'oil',
+            name: 'Oil',
+            removalId,
+          });
           const { body } = await call(`POST ${SERVICES}/:service/restore`, {
             path: MAIN,
             service: 'oil',

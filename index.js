@@ -196,9 +196,9 @@ module.exports = function createPlugin(app) {
 
   function loadRemoved(item) {
     if (!item) return null;
-    const { revision, removedAt } = item;
+    const { removalId, revision, removedAt } = item;
     const [service] = loadServices([item.service]);
-    return service ? { service, revision, removedAt } : null;
+    return service ? { removalId, service, revision, removedAt } : null;
   }
 
   // Reads the stored engines, and whether the file is to be saved again to name
@@ -412,7 +412,11 @@ module.exports = function createPlugin(app) {
       publishes: isPublisher(engine),
       running: isRunning(engine),
       lastRun: engine.runTime > 0 ? engine.time : null,
-      removedService: removed && { id: removed.id, name: removed.name },
+      removedService: removed && {
+        id: removed.id,
+        name: removed.name,
+        removalId: engine.removed.removalId,
+      },
       services: engine.services.map((service) =>
         describeService(service, engine.runTime, Date.now()),
       ),
@@ -498,6 +502,7 @@ module.exports = function createPlugin(app) {
         services: move(from.services),
         revision,
         removed: removed && {
+          removalId: from.removed.removalId,
           service: move([removed])[0],
           revision,
           removedAt: from.removed.removedAt,
@@ -1203,8 +1208,14 @@ module.exports = function createPlugin(app) {
         const services = engine.services.filter((item) => item !== service);
         const revision = newId();
         const removedAt = new Date().toISOString();
-        const removed = { service, revision, removedAt };
-        return saveEngine(res, engine, { services, revision, removed });
+        const removalId = newId();
+        const removed = { removalId, service, revision, removedAt };
+        return saveEngine(
+          res,
+          engine,
+          { services, revision, removed },
+          { removalId },
+        );
       }),
     );
 
