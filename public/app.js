@@ -198,7 +198,7 @@ function createServiceRow(card, id) {
     const service = current();
     const { path } = card.engine;
     runUndo(`${path} ${id}`, () =>
-      undoDone(path, service, service.lastDone.id),
+      undoDone(card.engine, service, service.lastDone.id),
     );
   });
   row
@@ -423,17 +423,35 @@ const undoReset = async (path, tripId) =>
     ? 'Trip hours restored'
     : 'Nothing to undo. The trip was changed since.';
 
-const undoDone = async (path, { id, name }, doneId) =>
-  (await undoServiceDone(path, id, doneId)).undone
+// The engine's reminders may have moved to its other entry since the page or the
+// message with the Undo was made. Returns the entry that has them now.
+async function ownerNow(engine, hasIt) {
+  const { engines } = await getEngines();
+  const moved = engines.find(
+    (item) => item.id === engine.id && item.path !== engine.path && hasIt(item),
+  );
+  return moved || engine;
+}
+
+async function undoDone(engine, { id, name }, doneId) {
+  const { path } = await ownerNow(engine, ({ services }) =>
+    services.some((item) => item.id === id && item.lastDone?.id === doneId),
+  );
+  return (await undoServiceDone(path, id, doneId)).undone
     ? `${name} is back as it was`
     : `Nothing to undo. ${name} was changed since.`;
+}
 
 const unremoveKey = (path) => `${path} removed`;
 
-const putBack = async (engine, { id, name }) => {
-  await restoreService(engine, id);
+async function putBack(engine, { id, name }) {
+  const owner = await ownerNow(
+    engine,
+    ({ removedService }) => removedService?.id === id,
+  );
+  await restoreService(owner, id);
   return `${name} reminder restored`;
-};
+}
 
 async function runUndo(key, undo) {
   if (busy.has(key)) return;
@@ -483,11 +501,12 @@ function resetTrip({ path, tripId }) {
   });
 }
 
-function markDone({ path }, service) {
+function markDone(engine, service) {
+  const { path } = engine;
   const { id, name, doneId } = service;
   return endWithUndo(`${path} ${id}`, {
     send: () => markServiceDone(path, id, doneId),
-    undo: () => undoDone(path, service, doneId),
+    undo: () => undoDone(engine, service, doneId),
     done: `${name} done`,
     check: name,
     failed: 'Not saved',

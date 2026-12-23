@@ -422,9 +422,7 @@ module.exports = function createPlugin(app) {
   // Publishes a reminder as a Signal K notification when it changes, so every app
   // and plugin on the boat can show it.
   function notify(path, state, message) {
-    if (state === 'ok' ? !notified.has(path) : notified.get(path) === message) {
-      return;
-    }
+    if (notified.get(path) === message) return;
     const levels = { ok: 'normal', soon: 'alert', due: 'warn' };
     app.handleMessage(plugin.id, {
       context: `vessels.${app.selfId}`,
@@ -445,8 +443,7 @@ module.exports = function createPlugin(app) {
         },
       ],
     });
-    if (state === 'ok') notified.delete(path);
-    else notified.set(path, message);
+    notified.set(path, message);
   }
 
   const notificationPath = (engine, id) =>
@@ -480,8 +477,8 @@ module.exports = function createPlugin(app) {
   // An engine can be stored twice, by its revolutions and by its state. Its
   // reminders belong to the entry that is sent to Signal K. This moves them there
   // after another entry has taken over, and returns whether it moved any. They
-  // are saved together with the hours, so they can't be half moved. Until then,
-  // `startTotal` is an entry's total before it counted anything.
+  // are saved together with the hours, so they can't be half moved. Until
+  // an entry has taken over, `startTotal` is its total before it counted anything.
   function settleReminders() {
     let moved = false;
     engines.paths.forEach((from) => {
@@ -509,9 +506,9 @@ module.exports = function createPlugin(app) {
       Object.assign(from, { services: [], revision: newId(), removed: null });
       moved = true;
     });
-    engines.paths.forEach((engine) =>
-      Object.assign(engine, { startTotal: undefined }),
-    );
+    engines.paths
+      .filter(isPublisher)
+      .forEach((engine) => Object.assign(engine, { startTotal: undefined }));
     return moved;
   }
 
@@ -537,6 +534,7 @@ module.exports = function createPlugin(app) {
       .forEach((path) => {
         try {
           notify(path, 'ok', 'Service reminder removed');
+          notified.delete(path);
         } catch (err) {
           app.debug(`Notifying failed: ${err.message}`); // tried again hourly
         }
@@ -710,6 +708,12 @@ module.exports = function createPlugin(app) {
         // while the plugin was restarting.
         list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
         outdated = settleReminders() || outdated;
+        // In case the server still shows a reminder that was just removed.
+        list.paths
+          .filter((engine) => engine.removed)
+          .map((engine) => notificationPath(engine, engine.removed.service.id))
+          .filter((path) => !notified.has(path))
+          .forEach((path) => notified.set(path, ''));
         checkAllServices();
         updateStatus();
       })
@@ -1086,7 +1090,12 @@ module.exports = function createPlugin(app) {
             body.runTime - engine.runTime,
           );
         }
-        if (has('runTime')) changes.runTime = body.runTime;
+        if (has('runTime')) {
+          Object.assign(changes, {
+            runTime: body.runTime,
+            startTotal: undefined,
+          });
+        }
         if (has('runTimeTrip')) {
           Object.assign(changes, newTrip(body.runTimeTrip));
         }
@@ -1313,6 +1322,9 @@ module.exports = function createPlugin(app) {
               // predate names don't send one: keep what is stored.
               edits.set(engine, {
                 runTime,
+                ...(runTime === engine.runTime
+                  ? {}
+                  : { startTotal: undefined }),
                 // The same trip value leaves the trip, and its undo, alone.
                 ...(runTimeTrip === engine.runTimeTrip
                   ? {}

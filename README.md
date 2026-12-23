@@ -37,7 +37,7 @@ The defaults suit most boats.
 
 Hours are published in seconds as `propulsion.<engine>.runTime` and `propulsion.<engine>.runTimeTrip`.
 
-A service reminder is published as `notifications.propulsion.<engine>.service.<id>`: `alert` for the last tenth of its interval, `warn` once it is due and `normal` after it is done or removed.
+A service reminder is published as `notifications.propulsion.<engine>.service.<id>`: `normal`, `alert` for the last tenth of its interval and `warn` once it is due. It is `normal` again after it is done or removed.
 
 The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored path, for example `propulsion.port.revolutions`. Running times (`runTime`, `runTimeTrip`, `remaining`) are in seconds, `everyHours` is in hours and `everyMonths` in months. Dates like `2026-05-10` are calendar days, and a reminder falls due by the day in the server's time zone, which `GET /engines` gives as `today`.
 

@@ -2264,18 +2264,23 @@ describe('signalk-engine-hours plugin', function () {
         const added = await addOil();
         assert.equal(added.id, 'oil-and-filter');
         assert.equal(added.remaining, 3600);
-        assert.deepEqual(notifications(), []);
+        assert.deepEqual(notifications(), ['normal']);
 
         for (let at = 120; at <= 60 + 3600; at += 60) {
           deltaCallback(makeDelta(MAIN, 100, ts(at)));
         }
-        assert.deepEqual(notifications(), ['alert', 'warn']);
+        assert.deepEqual(notifications(), ['normal', 'alert', 'warn']);
         assert.equal((await listed())[0].services[0].state, 'due');
 
         const doneId = await currentDoneId();
         const { body } = await finish(doneId);
         assert.equal(body.engine.services[0].state, 'ok');
-        assert.deepEqual(notifications(), ['alert', 'warn', 'normal']);
+        assert.deepEqual(notifications(), [
+          'normal',
+          'alert',
+          'warn',
+          'normal',
+        ]);
 
         assert.equal((await undoFinish(doneId)).body.undone, true);
         assert.equal((await listed())[0].services[0].state, 'due');
@@ -2330,6 +2335,31 @@ describe('signalk-engine-hours plugin', function () {
         await start({});
         assert.equal((await listed())[0].services[0].state, 'ok');
         assert.deepEqual(notifications(), ['warn', 'warn', 'normal']);
+      });
+
+      it('corrects what the server may still show from before', async function () {
+        run(MAIN, 60);
+        const body = { name: 'Belt', everyHours: 5 };
+        await call(`POST ${SERVICES}`, { path: MAIN, body });
+        await addOil();
+        await call(`DELETE ${SERVICES}/:service`, {
+          path: MAIN,
+          service: 'oil-and-filter',
+        });
+        await plugin.stop();
+        // A new plugin object knows nothing of what was sent.
+        plugin = createPlugin(app);
+        app.handleMessage.resetHistory();
+        await start(defaultOptions);
+        const sent = app.handleMessage
+          .getCalls()
+          .flatMap((c) => c.args[1].updates[0].values || [])
+          .filter((v) => /^notifications/.test(v.path))
+          .map((v) => [v.path.split('.').pop(), v.value.state]);
+        assert.deepEqual(sent, [
+          ['belt', 'normal'],
+          ['oil-and-filter', 'normal'],
+        ]);
       });
 
       it('updates the notification when the engine is renamed', async function () {
@@ -2765,6 +2795,31 @@ describe('signalk-engine-hours plugin', function () {
           const [, to] = await listed();
           assert.equal(to.runTime, 160);
           assert.equal(to.services[0].remaining, services[0].remaining - 60);
+        });
+
+        it('count what an entry ran before it took over in a later session', async function () {
+          await put([{ path: OTHER, runTime: 7200, runTimeTrip: 0 }]);
+          await call(`POST ${SERVICES}`, {
+            path: OTHER,
+            body: { name: 'Oil', everyHours: 10 },
+          });
+          await plugin.stop();
+          // As saved when stopped just before the reminders moved.
+          const file = path.join(tmpDir, 'engines.json');
+          const { engines } = JSON.parse(await fs.readFile(file));
+          engines.paths.push({
+            path: MAIN,
+            runTime: 60,
+            runTimeTrip: 60,
+            startTotal: 0,
+          });
+          await fs.writeFile(file, JSON.stringify({ engines }));
+          await start({ monitorPath: 'propulsion.*.state' });
+          assert.equal((await listed())[0].services.length, 1);
+          await plugin.stop();
+          await start({});
+          const [, to] = await listed();
+          assert.equal(to.services[0].remaining, 10 * 3600 - 60);
         });
 
         it('count toward the number of engines that can be sent', async function () {
