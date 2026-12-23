@@ -1,14 +1,63 @@
 # signalk-engine-hours
 
-Signal K engine hours logger keeps engine runtime data in persistent storage. Engines that report revolutions to the Signal K server are logged automatically. Users can change how often engine revolutions are monitored; the current default is 60s. When the Signal K server starts, previously logged data is read from persistent storage. Runtime data is written to persistent storage shortly after changes (debounced). From the WebApp, engine runtimes can be set and changed.
+Keeps the running hours of every engine on your boat, in one place, for as long as you own her.
 
-![Engine Hours Editor](docs/screenshots/main.png)
+![The Engine Hours dashboard](docs/screenshots/main.png)
 
-## Configuration
+- **Nothing to set up.** Turn the plugin on and start an engine. Every engine that reports revolutions to Signal K appears by itself.
+- **Reads like the meter on your engine panel.** Total hours, trip hours and whether the engine is running, updated live.
+- **Made for the helm.** Large buttons, light and dark displays, and a red one that spares your night vision. _Auto_ follows the boat's `environment.mode` when it has one.
+- **Works offline.** The page loads everything from your own server.
 
-- **Detect engine running by monitoring** — `propulsion.*.revolutions` (default) or `propulsion.*.state`.
-- **updateRate** — how often engine revolutions/state is sampled, in seconds. Default 60s.
-- **minReportInterval** — runtime values (`propulsion.*.runTime`, `propulsion.*.runTimeTrip`) are published to Signal K when they change, and in addition at least this often (hours), so consumers such as loggers and dashboards keep receiving values while an engine is stopped. Default 12h, maximum 168h, `0` disables periodic reports.
+## Using it
+
+Open **Engine Hours** from the server's Webapps page.
+
+| To                           | Do this                                                                                                        |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Start a new trip             | Tap **Reset trip**. Tapped it by mistake? **Undo reset** stays on the card for a day, or until the next reset. |
+| Match an existing hour meter | Tap **Edit** and type the total, as `1250.5`, `1250,5` or `1250:30`.                                           |
+| Name an engine               | Tap **Edit** and type a name.                                                                                  |
+| Remove an old engine         | Tap **Edit**, then **Remove engine**.                                                                          |
+
+On a server with security enabled, everyone who can view the boat's data can view the hours, accounts with write access can also reset the trip, and administrators can edit. Older servers only let administrators in.
+
+## Settings
+
+The defaults suit most boats.
+
+- **How to detect a running engine**: engine speed (`propulsion.*.revolutions`) or engine state (`propulsion.*.state`). Switching keeps the logged hours.
+- **Check engines every (seconds)**: default 60.
+- **Re-send unchanged hours every (hours)**: keeps loggers and dashboards supplied while an engine is off. Default 12, maximum 168, `0` turns it off.
+
+## For developers
+
+Hours are published in seconds as `propulsion.<engine>.runTime` and `propulsion.<engine>.runTimeTrip`.
+
+The HTTP API is under `/plugins/signalk-engine-hours`. Durations are in seconds and `:path` is the monitored path, for example `propulsion.port.revolutions`.
+
+| Request                            | Body                                                          | Access |
+| ---------------------------------- | ------------------------------------------------------------- | ------ |
+| `GET /engines`                     |                                                               | read   |
+| `POST /engines/:path/trip/reset`   | `{ "tripId": "…" }` from `GET /engines`                       | write  |
+| `POST /engines/:path/trip/undo`    | the same `tripId`, to take that reset back                    | write  |
+| `PATCH /engines/:path?revision=…`  | any of `name`, `runTime`, and `runTimeTrip` with its `tripId` | admin  |
+| `DELETE /engines/:path?revision=…` |                                                               | admin  |
+| `GET /hours`, `PUT /hours`         | the whole list, kept for older clients                        | admin  |
+
+`GET /engines` gives both ids. They keep a late request from changing something newer:
+
+- `tripId` changes when a trip is reset, restored or edited. Repeating a reset answers 200 and changes nothing. Undo works for a day, or until the next reset or trip edit, and answers `undone: false` when there is nothing to undo.
+- `revision` changes with every edit, not with a trip reset or while the engine runs.
+- A reset of any other trip, an edit of an older revision and a new trip value for an older trip are answered with 409.
+
+The ids protect against other people's changes, not against the engine itself. A new total or trip is a meter reading: `PATCH` sets the counter to it when it is saved, whatever was counted while it was being typed. Counters that aren't sent keep counting.
+
+`PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
+
+When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
+
+Before going back to 1.7.0 or older, keep a copy of `engines.json` from the plugin's data directory. Older versions drop names and undo information. They also don't move hours between `revolutions` and `state`, so keep the setting that the hours are stored under or rename the `path` in the file while the server is stopped.
 
 ## Versions
 

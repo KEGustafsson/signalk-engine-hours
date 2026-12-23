@@ -1,67 +1,130 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <title>Engine Hours Editor</title>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta
-      name="description"
-      content="A web application for editing engine hours data."
-    />
+    <title>Engine Hours</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Engine hours for your boat" />
+    <meta name="color-scheme" content="light dark" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; style-src 'self' https://cdnjs.cloudflare.com; font-src https://cdnjs.cloudflare.com; img-src 'self'; connect-src 'self'; script-src 'self';"
+      content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
     />
     <link rel="icon" type="image/png" href="icons/icon-72x72.png" />
-    <link
-      href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"
-      rel="stylesheet"
-      integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw=="
-      crossorigin="anonymous"
-      referrerpolicy="no-referrer"
-    />
     <link rel="stylesheet" href="app.css" />
+    <script type="module" src="app.js"></script>
   </head>
 
   <body>
-    <div class="main-container">
-      <div class="header">
-        <img
-          src="icons/icon-72x72.png"
-          alt="Engine Hours Icon"
-          class="header-icon"
-        />
-        <h1>Engine Hours Editor</h1>
-      </div>
-      <div class="content-area">
-        <div
-          id="error-container"
-          aria-live="assertive"
-          aria-atomic="false"
-        ></div>
-        <div id="json-container"></div>
-        <div class="action-buttons">
-          <button
-            id="reload-button"
-            class="btn-modern btn-primary-modern"
-            aria-label="Reload Data"
-          >
-            <i class="fas fa-sync-alt"></i>
-            Reload Data
-          </button>
-          <button
-            id="save-button"
-            class="btn-modern btn-success-modern"
-            style="display: none"
-            aria-label="Save Changes"
-          >
-            <i class="fas fa-save"></i>
-            Save Changes
-          </button>
-        </div>
-      </div>
+    <header class="topbar">
+      <h1>Engine Hours</h1>
+      <p id="link" class="link" role="status"></p>
+      <a id="sign-in" href="/admin/#/login" hidden>Sign in to make changes</a>
+      <label class="display">
+        <span>Display</span>
+        <select id="display">
+          <option value="auto">Auto</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+          <option value="red">Red</option>
+        </select>
+      </label>
+    </header>
+
+    <main>
+      <section id="notice" class="notice" role="status" hidden></section>
+      <div id="engines" class="engines"></div>
+    </main>
+
+    <div id="toast" class="toast" role="status" hidden>
+      <span id="toast-text"></span>
+      <button id="toast-undo" type="button" class="button">Undo</button>
     </div>
 
-    <script src="app.js"></script>
+    <template id="engine-template">
+      <article class="engine">
+        <header>
+          <h2 data-name></h2>
+          <p class="state" data-state></p>
+        </header>
+        <div class="meter" role="img" data-meter>
+          <span class="padding" data-padding></span><span data-whole></span
+          ><span class="tenth" data-tenth></span>
+        </div>
+        <p class="exact"><span data-exact></span> in total</p>
+        <div class="trip">
+          <p>
+            <span class="label">This trip</span>
+            <strong data-trip></strong>
+          </p>
+          <button type="button" class="button" data-reset>Reset trip</button>
+          <button type="button" class="undo" data-undo></button>
+        </div>
+        <footer>
+          <p data-last></p>
+          <button type="button" class="button quiet" data-edit>Edit</button>
+        </footer>
+      </article>
+    </template>
+
+    <dialog id="editor" aria-labelledby="editor-title">
+      <form method="dialog" novalidate>
+        <h2 id="editor-title"></h2>
+        <label>
+          Name
+          <input id="edit-name" type="text" maxlength="40" autocomplete="off" />
+        </label>
+        <label>
+          Total hours
+          <input
+            id="edit-total"
+            type="text"
+            inputmode="decimal"
+            autocomplete="off"
+            aria-describedby="hint-total"
+          />
+          <small id="hint-total" aria-live="polite"></small>
+        </label>
+        <label>
+          Trip hours
+          <input
+            id="edit-trip"
+            type="text"
+            inputmode="decimal"
+            autocomplete="off"
+            aria-describedby="hint-trip"
+          />
+          <small id="hint-trip" aria-live="polite"></small>
+        </label>
+        <p id="editor-error" class="error" role="alert"></p>
+        <div class="actions">
+          <button id="editor-remove" type="button" class="button danger">
+            Remove engine
+          </button>
+          <button id="editor-cancel" type="button" class="button">
+            Cancel
+          </button>
+          <button id="editor-save" type="submit" class="button primary">
+            Save
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="remover" aria-labelledby="remover-title">
+      <form method="dialog">
+        <h2 id="remover-title"></h2>
+        <p id="remover-text"></p>
+        <p id="remover-error" class="error" role="alert"></p>
+        <div class="actions">
+          <button id="remover-cancel" type="button" class="button">
+            Keep engine
+          </button>
+          <button id="remover-confirm" type="submit" class="button danger">
+            Remove engine
+          </button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>
