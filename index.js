@@ -70,9 +70,6 @@ module.exports = function createPlugin(app) {
   // notification path -> message shown there now, so only changes are sent. Kept
   // while the plugin is stopped, because the server keeps showing them.
   const notified = new Map();
-  // engine -> { service, revision, removedAt }: the reminder that was removed last,
-  // and the engine's revision since then.
-  const removedService = new WeakMap();
   let serviceTimer = null;
   let staleAfterMs = 0;
   let monitorPath = '';
@@ -195,6 +192,24 @@ module.exports = function createPlugin(app) {
     return trip;
   }
 
+  function loadRemoved(item) {
+    if (!item) return null;
+    const { revision, removedAt } = item;
+    const [service] = loadServices([item.service]);
+    return service ? { service, revision, removedAt } : null;
+  }
+
+  // If the engine has an entry for the path that is monitored now, that one sends
+  // the notifications. It takes over the reminders, unless it has its own.
+  function handOver(from, to) {
+    if (!to || !from.services.length || to.services.length) return;
+    const difference = to.runTime - from.runTime;
+    const services = shiftServices(from.services, difference);
+    // New revisions: nothing removed before can be put back next to them.
+    Object.assign(to, { services, revision: newId() });
+    Object.assign(from, { services: [], revision: newId() });
+  }
+
   // Reads the stored engines, and whether the file is to be saved again to name
   // the path. Returns null if the content makes no sense.
   // `monitored` is the path of the run that loads them: by now, another run with
@@ -236,6 +251,7 @@ module.exports = function createPlugin(app) {
           ? p.time
           : new Date().toISOString(),
         services: loadServices(p.services),
+        removed: loadRemoved(p.removed),
       }));
     // Only after switching: an engine that was removed must stay removed. Files
     // from before 1.8 don't say what was monitored, so nothing is known to have
@@ -256,6 +272,11 @@ module.exports = function createPlugin(app) {
       ) {
         app.debug(`${engine.path} is now monitored as ${path}`);
         Object.assign(engine, { path });
+      } else {
+        handOver(
+          engine,
+          stored.find((item) => item.path === path),
+        );
       }
     });
     return { stored, outdated };
@@ -370,10 +391,9 @@ module.exports = function createPlugin(app) {
 
   // The reminder that can be put back: the last one removed, for a day, as long as
   // nobody has edited the engine since. A new total would have moved it.
-  function restorable(engine) {
-    const removed = removedService.get(engine);
+  function restorable({ removed, revision }) {
     return removed &&
-      removed.revision === engine.revision &&
+      removed.revision === revision &&
       isRecent(removed.removedAt)
       ? removed.service
       : null;
@@ -1125,16 +1145,9 @@ module.exports = function createPlugin(app) {
       withService((service, engine, req, res) => {
         const services = engine.services.filter((item) => item !== service);
         const revision = newId();
-        return saveEngine(res, engine, { services, revision }).then(() => {
-          // Unless saving failed.
-          if (engine.revision === revision) {
-            removedService.set(engine, {
-              service,
-              revision,
-              removedAt: new Date().toISOString(),
-            });
-          }
-        });
+        const removedAt = new Date().toISOString();
+        const removed = { service, revision, removedAt };
+        return saveEngine(res, engine, { services, revision, removed });
       }),
     );
 
@@ -1231,6 +1244,17 @@ module.exports = function createPlugin(app) {
         inTurn(res, () => {
           const run = engines;
           const before = [...run.paths];
+          // The list doesn't show reminders, so leaving an engine out of it can't
+          // mean to remove them.
+          const kept = before.filter(
+            (item) =>
+              item.services.length > 0 &&
+              !paths.some((p) => p.path === item.path),
+          );
+          if (paths.length + kept.length > MAX_ENGINES) {
+            res.status(400).send('Too many engines');
+            return undefined;
+          }
           const edits = new Map();
           const added = [];
           paths.forEach((p) => {
@@ -1276,11 +1300,9 @@ module.exports = function createPlugin(app) {
               list,
               added.map((item) => ({ ...item })),
             );
-            // The list doesn't show reminders, so leaving an engine out of it can't
-            // mean to remove them.
-            const kept = [
+            const all = [
               ...before.filter(
-                (item) => edits.has(item) || item.services.length > 0,
+                (item) => edits.has(item) || kept.includes(item),
               ),
               ...list.paths,
             ];
@@ -1288,7 +1310,7 @@ module.exports = function createPlugin(app) {
             const order = new Map(paths.map((p, index) => [p.path, index]));
             const rank = ({ path }) =>
               order.has(path) ? order.get(path) : paths.length;
-            return kept.sort((a, b) => rank(a) - rank(b));
+            return all.sort((a, b) => rank(a) - rank(b));
           };
           return answerWhenSaved(
             saveChange(edits, arrange),

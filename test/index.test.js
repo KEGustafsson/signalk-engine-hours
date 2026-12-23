@@ -2433,11 +2433,14 @@ describe('signalk-engine-hours plugin', function () {
         const { services } = (await listed())[0];
         assert.equal((await restore()).status, 404);
 
-        const { revision } = (await remove()).body.engine;
-        assert.deepEqual((await listed())[0].removedService, {
+        const { revision, removedService } = (await remove()).body.engine;
+        assert.deepEqual(removedService, {
           id: service,
           name: 'Oil and filter',
         });
+        await plugin.stop();
+        await start(defaultOptions);
+        assert.deepEqual((await listed())[0].removedService, removedService);
         assert.equal((await restore({ revision })).status, 200);
         assert.deepEqual((await listed())[0].services, services);
         assert.equal((await listed())[0].removedService, null);
@@ -2550,6 +2553,40 @@ describe('signalk-engine-hours plugin', function () {
               [OTHER, services, true],
             ],
           );
+        });
+
+        it('follow the engine to the entry of a new detection setting', async function () {
+          run(MAIN, 60);
+          await addOil({ done: { date: '2020-01-01' }, everyMonths: 12 });
+          const [{ services }] = await listed();
+          const hours = (path, runTime) => ({ path, runTime, runTimeTrip: 0 });
+          await put([hours(MAIN, 60), hours(OTHER, 7200)]);
+          assert.deepEqual(notifications(), ['warn']);
+          const before = (await listed()).map((e) => e.revision);
+          await restart();
+          const [from, to] = await listed();
+          assert.deepEqual(from.services, []);
+          assert.ok(
+            ![from.revision, to.revision].some((r) => before.includes(r)),
+          );
+          assert.equal(to.services[0].doneId, services[0].doneId);
+          assert.equal(to.services[0].remaining, services[0].remaining);
+          assert.deepEqual(notifications(), ['warn', 'warn']);
+        });
+
+        it('count toward the number of engines that can be sent', async function () {
+          run(MAIN, 60);
+          await addOil();
+          const others = (count) =>
+            Array.from({ length: count }, (_, n) => ({
+              path: `propulsion.e${n}.revolutions`,
+              runTime: 1,
+              runTimeTrip: 0,
+            }));
+          assert.equal(await put(others(64)), 'Too many engines');
+          assert.equal((await listed()).length, 1);
+          assert.equal(await put(others(63)), 'OK');
+          assert.equal((await listed()).length, 64);
         });
 
         it('say which of two entries is sent to Signal K', async function () {

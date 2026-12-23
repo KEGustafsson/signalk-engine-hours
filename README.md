@@ -65,7 +65,7 @@ The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored 
 
 The ids protect against other people's changes, not against the engine itself. A new total or trip is a meter reading: `PATCH` sets the counter to it when it is saved, whatever was counted while it was being typed. Counters that aren't sent keep counting.
 
-An engine can be stored twice, by its revolutions and by its state, if the detection setting was changed. Only the entry for the current setting sends hours and reminders to Signal K. The other one has `publishes: false`, and the page says so.
+An engine can be stored twice, by its revolutions and by its state, if the detection setting was changed. Only the entry for the current setting sends hours and reminders to Signal K. When the setting is changed, it takes over the reminders, unless it has its own. The other one has `publishes: false`, and the page says so.
 
 `PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. Engines with reminders stay, because the list doesn't show those: remove them with `DELETE`. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
 
