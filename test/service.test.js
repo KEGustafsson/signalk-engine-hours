@@ -116,4 +116,23 @@ describe('service reminders', function () {
       { date: '0026-06-01' },
     ].forEach((body) => assert.equal(parse(body), null, JSON.stringify(body)));
   });
+
+  it('allows tomorrow, also on the nights the clocks change', function () {
+    const zone = process.env.TZ;
+    const accepts = (...date) => {
+      const parse = (day) =>
+        parseDone({ date: day }, { runTime: 0 }, at(...date));
+      return (days) => days.map((day) => !!parse(day));
+    };
+    try {
+      process.env.TZ = 'America/New_York';
+      const spring = accepts(2026, 2, 7, 23, 30);
+      assert.deepEqual(spring(['2026-03-08', '2026-03-09']), [true, false]);
+      const autumn = accepts(2026, 10, 1, 0, 30);
+      assert.deepEqual(autumn(['2026-11-02', '2026-11-03']), [true, false]);
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
 });
