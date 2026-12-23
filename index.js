@@ -51,7 +51,7 @@ module.exports = function createPlugin(app) {
   const metaPublished = new Set();
   // engine -> number of reports it has sent, to tell if any came in meanwhile.
   const reports = new WeakMap();
-  // Lists whose file couldn't be brought up to date before they were stopped.
+  // Lists that changed after they were stopped, or whose save failed then.
   const unsaved = new WeakSet();
   // path -> arrival time (ms) of its latest delta in this session.
   const lastSeen = new Map();
@@ -328,6 +328,7 @@ module.exports = function createPlugin(app) {
         addCounted(back, engine, seconds, seconds);
         list.paths.push(back);
         if (engines === list) scheduleDebouncedWrite();
+        else unsaved.add(list);
       });
     });
   }
@@ -904,6 +905,16 @@ module.exports = function createPlugin(app) {
       }),
     );
 
+    // A counter from a whole list. A client that edits what it read and sends it
+    // back also returns `seen`, so time counted since then can be kept. Without
+    // it, or if the counter was set back meanwhile, the value is taken as it is.
+    function sentValue(sent, engine, key) {
+      const seen = sent.seen && sent.seen[key];
+      if (!isDuration(seen)) return sent[key];
+      if (sent[key] === seen) return engine[key];
+      return sent[key] + Math.max(0, engine[key] - seen);
+    }
+
     // Original whole-list API, kept for existing integrations.
     const listHours = (req, res) => {
       res.json({
@@ -914,6 +925,8 @@ module.exports = function createPlugin(app) {
           runTimeTrip: engine.runTimeTrip,
           running: engine.running,
           time: engine.time,
+          // What this answer shows, for `sentValue` when it is sent back.
+          seen: { runTime: engine.runTime, runTimeTrip: engine.runTimeTrip },
         })),
       });
     };
@@ -947,8 +960,9 @@ module.exports = function createPlugin(app) {
           const added = [];
           paths.forEach((p) => {
             const engine = before.find((item) => item.path === p.path);
-            const { runTime, runTimeTrip } = p;
             if (engine) {
+              const runTime = sentValue(p, engine, 'runTime');
+              const runTimeTrip = sentValue(p, engine, 'runTimeTrip');
               // Whether and when it ran is for the engine to report. Clients that
               // predate names don't send one: keep what is stored.
               edits.set(engine, {
@@ -964,8 +978,8 @@ module.exports = function createPlugin(app) {
               added.push({
                 path: p.path,
                 name: sanitizeName(p.name),
-                runTime,
-                ...newTrip(runTimeTrip),
+                runTime: p.runTime,
+                ...newTrip(p.runTimeTrip),
                 revision: newId(),
                 running: false,
                 time: Number.isFinite(Date.parse(p.time))

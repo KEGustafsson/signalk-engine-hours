@@ -1479,6 +1479,54 @@ describe('signalk-engine-hours plugin', function () {
         }
       });
 
+      describe('PUT /hours with a list that was read earlier', function () {
+        async function readThenRun() {
+          run(MAIN, 100);
+          const list = await new Promise((json) => {
+            routes['GET /hours']({}, { json });
+          });
+          deltaCallback(makeDelta(MAIN, 100, ts(150)));
+          return JSON.parse(JSON.stringify(list));
+        }
+        const counters = async () => {
+          const [{ runTime, runTimeTrip }] = await listed();
+          return [runTime, runTimeTrip];
+        };
+
+        it('keeps what was counted since if nothing was edited', async function () {
+          const list = await readThenRun();
+          const id = await tripId();
+          assert.equal(await put(list), 'OK');
+          assert.deepEqual(await counters(), [150, 150]);
+          assert.equal(await tripId(), id);
+        });
+
+        it('adds what was counted since to edited hours', async function () {
+          const list = await readThenRun();
+          Object.assign(list.paths[0], { runTime: 5000, runTimeTrip: 0 });
+          await put(list);
+          assert.deepEqual(await counters(), [5050, 50]);
+        });
+
+        it('leaves a trip alone that was reset since', async function () {
+          const list = await readThenRun();
+          await reset(await tripId());
+          list.paths[0].runTime = 5000;
+          await put(list);
+          assert.deepEqual(await counters(), [5050, 0]);
+        });
+
+        it('takes the hours as they are from clients that drop `seen`', async function () {
+          const list = await readThenRun();
+          delete list.paths[0].seen;
+          await put(list);
+          assert.deepEqual(await counters(), [100, 100]);
+          list.paths[0].seen = { runTime: 'x', runTimeTrip: -1 };
+          await put(list);
+          assert.deepEqual(await counters(), [100, 100]);
+        });
+      });
+
       it('keeps the undo when PUT /hours leaves the trip as it is', async function () {
         run(MAIN, 60);
         const id = await tripId();
@@ -1770,6 +1818,29 @@ describe('signalk-engine-hours plugin', function () {
             write.resetBehavior();
             write.callThrough();
           });
+        });
+
+        it('is saved as back even if the plugin stops meanwhile', async function () {
+          deltaCallback(makeDelta(MAIN, 0, ts(60)));
+          const until = {};
+          write.resetBehavior();
+          write.callsFake(async (...args) => {
+            await new Promise((resolve) => {
+              until.saved = resolve;
+            });
+            return write.wrappedMethod.apply(fs, args);
+          });
+          const removal = call('DELETE /engines/:path', { path: MAIN });
+          await settle();
+          deltaCallback(makeDelta(MAIN, 0, ts(90)));
+          const stopped = plugin.stop();
+          const { saved } = until;
+          write.resetBehavior();
+          write.callThrough();
+          saved();
+          await removal;
+          await stopped;
+          assert.deepEqual(await stored(), [0, 0]);
         });
 
         it('starts again from zero if it started', async function () {
