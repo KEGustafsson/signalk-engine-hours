@@ -2510,10 +2510,13 @@ describe('signalk-engine-hours plugin', function () {
 
       describe('and PUT /hours, which knows nothing of them', function () {
         const OTHER = 'propulsion.main.state';
+        // Resolves to the status and the text of the answer.
         const put = (paths) =>
           new Promise((resolve) => {
-            const res = { status: () => res, send: resolve };
-            routes['PUT /hours']({ body: { paths } }, res);
+            const status = (code) => ({
+              send: (text) => resolve([code, text]),
+            });
+            routes['PUT /hours']({ body: { paths } }, { status });
           });
         const restart = async () => {
           await plugin.stop();
@@ -2574,6 +2577,37 @@ describe('signalk-engine-hours plugin', function () {
           assert.deepEqual(notifications(), ['warn', 'warn']);
         });
 
+        it('follow the engine when its monitored entry appears', async function () {
+          await put([{ path: OTHER, runTime: 7200, runTimeTrip: 0 }]);
+          const reminder = { name: 'Oil and filter', everyMonths: 12 };
+          await call(`POST ${SERVICES}`, {
+            path: OTHER,
+            body: { ...reminder, done: { date: '2020-01-01' } },
+          });
+          const [{ services }] = await listed();
+          run(MAIN, 60);
+          await new Promise((r) => setTimeout(r, 50));
+          const [from, to] = await listed();
+          assert.equal(from.path, OTHER);
+          assert.deepEqual(from.services, []);
+          assert.equal(to.services[0].doneId, services[0].doneId);
+          // Done at the engine's total before, and so it is now.
+          assert.equal(to.services[0].doneRunTime, to.runTime);
+          assert.deepEqual(notifications(), ['warn']);
+          const file = await fs.readFile(path.join(tmpDir, 'engines.json'));
+          const saved = JSON.parse(file).engines.paths;
+          assert.deepEqual(
+            saved.map((e) => e.services.length),
+            [0, 1],
+          );
+          // Adding one to the entry that isn't sent would bring back two sets.
+          const { status } = await call(`POST ${SERVICES}`, {
+            path: OTHER,
+            body: reminder,
+          });
+          assert.equal(status, 409);
+        });
+
         it('count toward the number of engines that can be sent', async function () {
           run(MAIN, 60);
           await addOil();
@@ -2583,9 +2617,9 @@ describe('signalk-engine-hours plugin', function () {
               runTime: 1,
               runTimeTrip: 0,
             }));
-          assert.equal(await put(others(64)), 'Too many engines');
+          assert.deepEqual(await put(others(64)), [400, 'Too many engines']);
           assert.equal((await listed()).length, 1);
-          assert.equal(await put(others(63)), 'OK');
+          assert.deepEqual(await put(others(63)), [200, 'OK']);
           assert.equal((await listed()).length, 64);
         });
 

@@ -144,6 +144,7 @@ function createCard(path) {
         'none',
         'services',
         'unsent',
+        'reminders',
         'unremove',
       ].map((name) => [name, part(name)]),
     ),
@@ -280,6 +281,7 @@ function renderCard(engine, label) {
   setText(parts.last, last);
 
   parts.unsent.hidden = engine.publishes;
+  parts.reminders.hidden = !engine.publishes;
 
   const { lastTrip } = engine;
   parts.undo.hidden = !access.trip || !lastTrip;

@@ -199,17 +199,6 @@ module.exports = function createPlugin(app) {
     return service ? { service, revision, removedAt } : null;
   }
 
-  // If the engine has an entry for the path that is monitored now, that one sends
-  // the notifications. It takes over the reminders, unless it has its own.
-  function handOver(from, to) {
-    if (!to || !from.services.length || to.services.length) return;
-    const difference = to.runTime - from.runTime;
-    const services = shiftServices(from.services, difference);
-    // New revisions: nothing removed before can be put back next to them.
-    Object.assign(to, { services, revision: newId() });
-    Object.assign(from, { services: [], revision: newId() });
-  }
-
   // Reads the stored engines, and whether the file is to be saved again to name
   // the path. Returns null if the content makes no sense.
   // `monitored` is the path of the run that loads them: by now, another run with
@@ -272,11 +261,6 @@ module.exports = function createPlugin(app) {
       ) {
         app.debug(`${engine.path} is now monitored as ${path}`);
         Object.assign(engine, { path });
-      } else {
-        handOver(
-          engine,
-          stored.find((item) => item.path === path),
-        );
       }
     });
     return { stored, outdated };
@@ -414,8 +398,7 @@ module.exports = function createPlugin(app) {
           ? { id: engine.lastTrip.id, runTime: engine.lastTrip.runTime }
           : null,
       revision: engine.revision,
-      // An engine can be stored twice, by its revolutions and by its state. Only
-      // one of the two is sent to Signal K.
+      // False for the second entry of an engine that is stored twice.
       publishes: isPublisher(engine),
       running: isRunning(engine),
       lastRun: engine.runTime > 0 ? engine.time : null,
@@ -484,9 +467,29 @@ module.exports = function createPlugin(app) {
     }
   }
 
+  // An engine can be stored twice, by its revolutions and by its state. Its
+  // reminders belong to the entry that is sent to Signal K. This returns the edits
+  // that move them there after another entry has taken over.
+  function strayReminders() {
+    const edits = new Map();
+    engines.paths.forEach((from) => {
+      if (!from.services.length || isPublisher(from)) return;
+      const id = from.path.split('.')[1];
+      const to = engines.paths.find(
+        (item) => item.path.split('.')[1] === id && isPublisher(item),
+      );
+      if (to.services.length || edits.has(to)) return;
+      // The hours left stay the same.
+      const services = shiftServices(from.services, to.runTime - from.runTime);
+      // New revisions: nothing removed before can be put back next to them.
+      edits.set(to, { services, revision: newId() });
+      edits.set(from, { services: [], revision: newId() });
+    });
+    return edits;
+  }
+
   // Updates every reminder's notification and clears those of removed ones.
-  function checkAllServices() {
-    if (!ready) return; // done at the end of loading
+  function notifyAll() {
     engines.paths.forEach(checkServices);
     const current = new Set(
       engines.paths
@@ -506,6 +509,25 @@ module.exports = function createPlugin(app) {
           app.debug(`Notifying failed: ${err.message}`); // tried again hourly
         }
       });
+  }
+
+  // Moves reminders to the entry that sends them, if needed, and updates their
+  // notifications.
+  function checkAllServices() {
+    if (!ready) return; // done at the end of loading
+    if (!strayReminders().size) {
+      notifyAll();
+      return;
+    }
+    const list = engines;
+    lastChange = lastChange
+      .then(async () => {
+        if (engines !== list) return;
+        await saveChange(strayReminders());
+        if (engines === list) notifyAll();
+      })
+      // Until it works, the notifications stay as they are.
+      .catch((err) => app.debug(`Moving reminders failed: ${err.message}`));
   }
 
   // Shown next to the plugin in the server's admin UI.
@@ -674,7 +696,10 @@ module.exports = function createPlugin(app) {
         // Stamped with now, like every re-send. The hours may have been edited
         // while the plugin was restarting.
         list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
-        checkAllServices();
+        const moves = strayReminders(); // nothing else is being saved yet
+        moves.forEach((values, engine) => Object.assign(engine, values));
+        outdated = outdated || moves.size > 0;
+        notifyAll();
         updateStatus();
       })
       // Also if stopped meanwhile: the next run may monitor the other path.
@@ -776,7 +801,10 @@ module.exports = function createPlugin(app) {
               reportData(engine);
               checkServices(engine);
             }
-            if (isNew) updateStatus();
+            if (isNew) {
+              updateStatus();
+              checkAllServices();
+            }
           });
         });
       },
@@ -1089,6 +1117,14 @@ module.exports = function createPlugin(app) {
       res.status(400).json({ message: 'Invalid service reminder' });
     }
 
+    // For adding reminders, which only the entry sent to Signal K can have.
+    const changeReminders = (handler) =>
+      changeRevision((engine, req, res) => {
+        if (isPublisher(engine)) return handler(engine, req, res);
+        res.status(409).json({ message: 'Its other entry has the reminders' });
+        return undefined;
+      });
+
     const replaceService = (engine, service, changes) =>
       engine.services.map((item) =>
         item === service ? { ...service, ...changes } : item,
@@ -1096,7 +1132,7 @@ module.exports = function createPlugin(app) {
 
     router.post(
       '/engines/:path/services',
-      changeRevision((engine, req, res) => {
+      changeReminders((engine, req, res) => {
         const definition = parseDefinition(req.body);
         const done = parseDone(req.body && req.body.done, engine, Date.now());
         if (!definition || !done || engine.services.length >= MAX_SERVICES) {
@@ -1154,7 +1190,7 @@ module.exports = function createPlugin(app) {
     // Puts back the reminder that was just removed, as it was.
     router.post(
       '/engines/:path/services/:service/restore',
-      changeRevision((engine, req, res) => {
+      changeReminders((engine, req, res) => {
         const service = restorable(engine);
         if (!service || service.id !== req.params.service) {
           res.status(404).json({ message: 'Nothing to put back' });
