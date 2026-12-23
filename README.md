@@ -93,5 +93,6 @@ Before going back to 1.7.0 or older, keep a copy of `engines.json` from the plug
 - v1.5.0 feat: engine hours reporting optimized
 - v1.6.0 fix: accrual clamp, auth, input hardening, UI state
 - v1.7.0 feat: minimum report interval (default 12h), publish edits immediately, Signal K plugin CI
+- v1.8.0 feat: live dashboard, service reminders, crew access, works offline
 
 See [CHANGELOG.md](CHANGELOG.md) for details.

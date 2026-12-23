@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.8.0
 
 - feat: new web app. A live dashboard with an hour meter per engine, one-tap
   trip reset with undo, custom engine names, and light, dark and red
