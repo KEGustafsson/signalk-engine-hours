@@ -144,6 +144,7 @@ function createCard(path) {
         'none',
         'services',
         'unsent',
+        'unremove',
       ].map((name) => [name, part(name)]),
     ),
   };
@@ -153,6 +154,10 @@ function createCard(path) {
     runUndo(path, () => undoReset(path, lastTrip.id));
   });
   card.parts.edit.addEventListener('click', () => openEditor(card.engine));
+  card.parts.unremove.addEventListener('click', () => {
+    const { engine } = card;
+    runUndo(unremoveKey(path), () => putBack(engine, engine.removedService));
+  });
   card.parts.add.addEventListener('click', () =>
     openServiceEditor(card.engine),
   );
@@ -163,6 +168,7 @@ function createCard(path) {
 function updateButtons({ engine, parts, rows }) {
   parts.reset.disabled = engine.runTimeTrip === 0 || busy.has(engine.path);
   parts.undo.disabled = busy.has(engine.path);
+  parts.unremove.disabled = busy.has(unremoveKey(engine.path));
   rows.forEach((row, id) => {
     row
       .querySelectorAll('[data-service-done], [data-service-undo]')
@@ -229,6 +235,16 @@ function renderServices(card, engine, label) {
       list.insertBefore(row, list.children[index] || null);
     }
   });
+  const { removedService } = engine;
+  const { unremove } = card.parts;
+  unremove.hidden = !access.admin || !removedService;
+  if (removedService) {
+    setText(unremove, `Undo removal of ${removedService.name}`);
+    unremove.setAttribute(
+      'aria-label',
+      `Undo removal of ${removedService.name} on ${label}`,
+    );
+  }
   list.hidden = !services.length;
   card.parts.none.hidden = services.length > 0;
   card.parts.add.hidden = !access.admin;
@@ -408,6 +424,13 @@ const undoDone = async (path, { id, name }, doneId) =>
   (await undoServiceDone(path, id, doneId)).undone
     ? `${name} is back as it was`
     : `Nothing to undo. ${name} was changed since.`;
+
+const unremoveKey = (path) => `${path} removed`;
+
+const putBack = async (engine, { id, name }) => {
+  await restoreService(engine, id);
+  return `${name} reminder restored`;
+};
 
 async function runUndo(key, undo) {
   if (busy.has(key)) return;
@@ -782,15 +805,10 @@ $('service-editor-remove').addEventListener('click', async () => {
     name: 'service-editor',
     isOpen: () => serviceEdit === session,
     send: () => removeService(engine, service.id),
-    done: ({ engine: latest }) => {
-      const restore = async () => {
-        await restoreService(latest, service.id);
-        return `${service.name} reminder restored`;
-      };
+    done: ({ engine: latest }) =>
       showToast(`${service.name} reminder removed`, () =>
-        runUndo(`${engine.path} ${service.id}`, restore),
-      );
-    },
+        runUndo(unremoveKey(engine.path), () => putBack(latest, service)),
+      ),
     failed: 'Not removed',
   });
 });

@@ -53,7 +53,7 @@ The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored 
 | `POST /engines/:path/services/:id/done`               | `{ "doneId": "…" }` from `GET /engines`                                                                          | write  |
 | `POST /engines/:path/services/:id/undo`               | the same `doneId`, to take that back                                                                             | write  |
 | `DELETE /engines/:path/services/:id?revision=…`       |                                                                                                                  | admin  |
-| `POST /engines/:path/services/:id/restore?revision=…` | with the revision that removing it returned, to put it back                                                      | admin  |
+| `POST /engines/:path/services/:id/restore?revision=…` | to put it back, for a day or until the engine is edited                                                          | admin  |
 | `GET /hours`, `PUT /hours`                            | the whole list, kept for older clients                                                                           | admin  |
 
 `GET /engines` gives these ids. They keep a late request from changing something newer:
@@ -67,7 +67,7 @@ The ids protect against other people's changes, not against the engine itself. A
 
 An engine can be stored twice, by its revolutions and by its state, if the detection setting was changed. Only the entry for the current setting sends hours and reminders to Signal K. The other one has `publishes: false`, and the page says so.
 
-`PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed with their reminders. An entry for the path from before the detection setting was changed updates the engine that moved. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
+`PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. Engines with reminders stay, because the list doesn't show those: remove them with `DELETE`. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
 
 When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
 

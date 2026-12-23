@@ -410,6 +410,10 @@ main {
   cursor: pointer;
 }
 
+.services > .undo {
+  margin-top: 0.25rem;
+}
+
 .undo[hidden] {
   display: none;
 }
