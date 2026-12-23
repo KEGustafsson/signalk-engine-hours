@@ -39,21 +39,22 @@ Hours are published in seconds as `propulsion.<engine>.runTime` and `propulsion.
 
 A service reminder is published as `notifications.propulsion.<engine>.service.<id>`: `alert` for the last tenth of its interval, `warn` once it is due and `normal` after it is done or removed.
 
-The HTTP API is under `/plugins/signalk-engine-hours`. Durations are in seconds and `:path` is the monitored path, for example `propulsion.port.revolutions`.
+The HTTP API is under `/plugins/signalk-engine-hours`. `:path` is the monitored path, for example `propulsion.port.revolutions`. Running times (`runTime`, `runTimeTrip`, `remaining`) are in seconds, `everyHours` is in hours and `everyMonths` in months. Dates like `2026-05-10` are calendar days, and a reminder falls due by the day in the server's time zone.
 
-| Request                                         | Body                                                                                                             | Access |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------ |
-| `GET /engines`                                  |                                                                                                                  | read   |
-| `POST /engines/:path/trip/reset`                | `{ "tripId": "…" }` from `GET /engines`                                                                          | write  |
-| `POST /engines/:path/trip/undo`                 | the same `tripId`, to take that reset back                                                                       | write  |
-| `PATCH /engines/:path?revision=…`               | any of `name`, `runTime`, and `runTimeTrip` with its `tripId`                                                    | admin  |
-| `DELETE /engines/:path?revision=…`              |                                                                                                                  | admin  |
-| `POST /engines/:path/services?revision=…`       | `{ "name": "Oil", "everyHours": 100, "everyMonths": 12 }`, optionally `done: { runTime, date }`, now if left out | admin  |
-| `PUT /engines/:path/services/:id?revision=…`    | `name`, `everyHours`, `everyMonths`, optionally `done` with the `doneId` it corrects                             | admin  |
-| `POST /engines/:path/services/:id/done`         | `{ "doneId": "…" }` from `GET /engines`                                                                          | write  |
-| `POST /engines/:path/services/:id/undo`         | the same `doneId`, to take that back                                                                             | write  |
-| `DELETE /engines/:path/services/:id?revision=…` |                                                                                                                  | admin  |
-| `GET /hours`, `PUT /hours`                      | the whole list, kept for older clients                                                                           | admin  |
+| Request                                               | Body                                                                                                             | Access |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------ |
+| `GET /engines`                                        |                                                                                                                  | read   |
+| `POST /engines/:path/trip/reset`                      | `{ "tripId": "…" }` from `GET /engines`                                                                          | write  |
+| `POST /engines/:path/trip/undo`                       | the same `tripId`, to take that reset back                                                                       | write  |
+| `PATCH /engines/:path?revision=…`                     | any of `name`, `runTime`, and `runTimeTrip` with its `tripId`                                                    | admin  |
+| `DELETE /engines/:path?revision=…`                    |                                                                                                                  | admin  |
+| `POST /engines/:path/services?revision=…`             | `{ "name": "Oil", "everyHours": 100, "everyMonths": 12 }`, optionally `done: { runTime, date }`, now if left out | admin  |
+| `PUT /engines/:path/services/:id?revision=…`          | `name`, `everyHours`, `everyMonths`, optionally `done` with the `doneId` it corrects                             | admin  |
+| `POST /engines/:path/services/:id/done`               | `{ "doneId": "…" }` from `GET /engines`                                                                          | write  |
+| `POST /engines/:path/services/:id/undo`               | the same `doneId`, to take that back                                                                             | write  |
+| `DELETE /engines/:path/services/:id?revision=…`       |                                                                                                                  | admin  |
+| `POST /engines/:path/services/:id/restore?revision=…` | to put back the reminder removed last                                                                            | admin  |
+| `GET /hours`, `PUT /hours`                            | the whole list, kept for older clients                                                                           | admin  |
 
 `GET /engines` gives these ids. They keep a late request from changing something newer:
 
@@ -64,7 +65,9 @@ The HTTP API is under `/plugins/signalk-engine-hours`. Durations are in seconds 
 
 The ids protect against other people's changes, not against the engine itself. A new total or trip is a meter reading: `PATCH` sets the counter to it when it is saved, whatever was counted while it was being typed. Counters that aren't sent keep counting.
 
-`PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
+An engine can be stored twice, by its revolutions and by its state, if the detection setting was changed. Only the entry for the current setting sends hours and reminders to Signal K. The other one has `publishes: false`, and the page says so.
+
+`PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed with their reminders. An entry for the path from before the detection setting was changed updates the engine that moved. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
 
 When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
 

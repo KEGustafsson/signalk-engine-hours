@@ -295,6 +295,11 @@ main {
   color: var(--soft);
 }
 
+.unsent {
+  padding-top: 0.75rem;
+}
+
+.unsent,
 .services .none {
   color: var(--soft);
 }

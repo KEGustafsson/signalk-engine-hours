@@ -9,17 +9,18 @@ const {
 const HOUR = 3600;
 
 describe('service reminders', function () {
-  const now = Date.parse('2026-06-15T00:00:00Z');
+  const at = (...date) => new Date(...date).getTime();
+  const now = at(2026, 5, 15, 12);
   const base = {
     id: 'oil',
     name: 'Oil',
     everyHours: 100,
     everyMonths: 12,
     doneRunTime: 1000 * HOUR,
-    doneAt: '2026-06-01T00:00:00.000Z',
+    doneOn: '2026-06-01',
   };
-  const describeAt = (changes, hours, at = now) =>
-    describeService({ ...base, ...changes }, hours * HOUR, at);
+  const describeAt = (changes, hours, when = now) =>
+    describeService({ ...base, ...changes }, hours * HOUR, when);
 
   it('goes by hours or date, whichever comes first', function () {
     assert.equal(describeAt({}, 1050).state, 'ok');
@@ -27,30 +28,29 @@ describe('service reminders', function () {
     assert.equal(describeAt({}, 1090).state, 'soon');
     assert.equal(describeAt({}, 1100).state, 'due');
     assert.equal(describeAt({}, 1130).remaining, -30 * HOUR);
-    assert.equal(describeAt({}, 1130).progress, 1);
-    const soon = Date.parse('2027-05-15T00:00:00Z');
+    assert.equal(describeAt({}, 1130).progress, 1.3);
+    const soon = at(2027, 4, 15);
     assert.equal(describeAt({}, 1000, soon).state, 'soon');
-    assert.equal(
-      describeAt({}, 1000, Date.parse('2027-06-01T00:00:00Z')).state,
-      'due',
-    );
+    // Due for the whole of the day, in the boat's own time zone.
+    assert.equal(describeAt({}, 1000, at(2027, 4, 31, 23, 59)).state, 'soon');
+    assert.equal(describeAt({}, 1000, at(2027, 5, 1)).state, 'due');
   });
 
   it('works with hours only and date only', function () {
     const hours = describeAt({ everyMonths: null }, 1050);
-    assert.equal(hours.dueAt, null);
+    assert.equal(hours.dueOn, null);
     const date = describeAt({ everyHours: null }, 99999);
     assert.equal(date.remaining, null);
     assert.equal(date.state, 'ok');
-    assert.equal(date.dueAt, '2027-06-01T00:00:00.000Z');
+    assert.equal(date.dueOn, '2027-06-01');
   });
 
   it('keeps month ends inside the month', function () {
-    const { dueAt } = describeAt(
-      { everyMonths: 1, doneAt: '2027-01-31T10:00:00.000Z' },
-      1000,
-    );
-    assert.equal(dueAt, '2027-02-28T10:00:00.000Z');
+    const dueOn = (doneOn, everyMonths) =>
+      describeAt({ doneOn, everyMonths }, 1000).dueOn;
+    assert.equal(dueOn('2027-01-31', 1), '2027-02-28');
+    assert.equal(dueOn('2027-12-31', 2), '2028-02-29');
+    assert.equal(dueOn('2026-03-31', 600), '2076-03-31');
   });
 
   it('makes readable, unique ids', function () {
@@ -64,13 +64,18 @@ describe('service reminders', function () {
       null,
       { ...base, id: '../x' },
       { ...base, id: undefined },
-      { ...base, doneAt: '+275760-09-13T00:00:00.000Z' },
+      { ...base, doneOn: '2026-02-31' },
       { ...base, name: 5 },
-      { ...base, doneAt: 'x' },
+      { ...base, doneOn: 'x' },
       { ...base, doneRunTime: null },
       { ...base },
     ];
-    const last = { id: 'a', doneRunTime: 5, doneAt: base.doneAt };
+    const last = {
+      id: 'a',
+      doneRunTime: 5,
+      doneOn: base.doneOn,
+      endedAt: '2026-06-01T10:00:00.000Z',
+    };
     const good = { ...base, doneId: 'b', lastDone: last };
     assert.deepEqual(loadServices([good, ...bad]), [good]);
     assert.deepEqual(loadServices('x'), []);
@@ -86,19 +91,27 @@ describe('service reminders', function () {
 
   it('accepts only a sensible time for when a job was last done', function () {
     const parse = (body) => parseDone(body, { runTime: 100 * HOUR }, now);
-    const doneAt = new Date(now).toISOString();
-    assert.deepEqual(parse(undefined), { doneRunTime: 100 * HOUR, doneAt });
+    assert.deepEqual(parse(undefined), {
+      doneRunTime: 100 * HOUR,
+      doneOn: '2026-06-15',
+    });
     assert.deepEqual(parse({ runTime: 5, date: '2026-01-02' }), {
       doneRunTime: 5,
-      doneAt: '2026-01-02T00:00:00.000Z',
+      doneOn: '2026-01-02',
     });
+    // Tomorrow has already begun further east.
+    assert.equal(parse({ date: '2026-06-16' }).doneOn, '2026-06-16');
     [
       'yesterday',
       5,
       [],
       { runTime: '5' },
       { runTime: 101 * HOUR },
+      { runTime: -1.7e308 },
       { date: 'x' },
+      { date: '2026-06-17' },
+      { date: '2026-02-31' },
+      { date: '2026-06-01T10:00:00Z' },
       { date: '+275760-09-13' },
       { date: '0026-06-01' },
     ].forEach((body) => assert.equal(parse(body), null, JSON.stringify(body)));

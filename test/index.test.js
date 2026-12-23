@@ -1322,6 +1322,7 @@ describe('signalk-engine-hours plugin', function () {
           tripId: body.engines[0].tripId,
           lastTrip: null,
           revision: body.engines[0].revision,
+          publishes: true,
           running: true,
           lastRun: ts(60),
           services: [],
@@ -2385,11 +2386,27 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal((await edit({ done, doneId })).status, 409);
         assert.equal((await edit({ done })).status, 409);
         assert.equal((await edit({})).status, 200);
-        const removed = await call(`DELETE ${SERVICES}/:service`, {
-          path: MAIN,
-          service: 'oil-and-filter',
-        });
-        assert.equal(removed.body.removed.doneRunTime, 60);
+      });
+
+      it('puts a removed reminder back as it was', async function () {
+        run(MAIN, 60);
+        await addOil({ everyMonths: 12 });
+        const doneId = await currentDoneId();
+        await finish(doneId);
+        const service = 'oil-and-filter';
+        const request = (route) => (query) =>
+          call(route, { path: MAIN, service, query });
+        const remove = request(`DELETE ${SERVICES}/:service`);
+        const restore = request(`POST ${SERVICES}/:service/restore`);
+        const { services } = (await listed())[0];
+        assert.equal((await restore()).status, 404);
+
+        const { revision } = (await remove()).body.engine;
+        assert.equal((await restore({ revision })).status, 200);
+        assert.deepEqual((await listed())[0].services, services);
+        assert.equal((await restore({ revision })).status, 409); // outdated
+        assert.equal((await restore()).status, 409); // already there
+        assert.equal((await undoFinish(doneId)).body.undone, true);
       });
 
       it('edits a reminder and survives a restart', async function () {
@@ -2414,7 +2431,48 @@ describe('signalk-engine-hours plugin', function () {
         assert.equal(service.everyHours, null);
         assert.equal(service.everyMonths, 6);
         assert.equal(service.doneRunTime, 30);
-        assert.equal(service.dueAt, '2026-07-05T00:00:00.000Z');
+        assert.equal(service.dueOn, '2026-07-05');
+      });
+
+      describe('of an engine whose detection setting changed', function () {
+        const OLD = MAIN;
+        const NEW = 'propulsion.main.state';
+        const put = (paths) =>
+          new Promise((resolve) => {
+            const res = { status: () => res, send: resolve };
+            routes['PUT /hours']({ body: { paths } }, res);
+          });
+        const restart = async () => {
+          await plugin.stop();
+          await start({ monitorPath: 'propulsion.*.state' });
+        };
+
+        it('stay when a list from before the change is sent', async function () {
+          run(MAIN, 60);
+          await addOil();
+          const [{ services }] = await listed();
+          await restart();
+          await put([{ path: OLD, runTime: 7200, runTimeTrip: 0 }]);
+          const [engine, ...rest] = await listed();
+          assert.deepEqual(rest, []);
+          assert.equal(engine.path, NEW);
+          assert.equal(engine.runTime, 7200);
+          assert.equal(engine.services[0].remaining, services[0].remaining);
+          assert.equal(engine.services[0].doneId, services[0].doneId);
+        });
+
+        it('say which of two entries is sent to Signal K', async function () {
+          run(MAIN, 60);
+          await put([
+            { path: OLD, runTime: 60, runTimeTrip: 0 },
+            { path: NEW, runTime: 10, runTimeTrip: 0 },
+          ]);
+          const publishing = async () =>
+            (await listed()).filter((e) => e.publishes).map((e) => e.path);
+          assert.deepEqual(await publishing(), [OLD]);
+          await restart();
+          assert.deepEqual(await publishing(), [NEW]);
+        });
       });
 
       it('rejects invalid reminders', async function () {

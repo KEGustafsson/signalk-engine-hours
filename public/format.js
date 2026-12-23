@@ -82,8 +82,7 @@ export function editableHours(seconds) {
 }
 
 // Rounds to the unit people plan in: "5 days", "3 weeks", "4 months".
-function calendarSpan(ms) {
-  const days = Math.round(ms / 86400000);
+function calendarSpan(days) {
   let [count, unit] = [Math.round(days / 30.44), 'month'];
   if (days < 14) [count, unit] = [days, 'day'];
   else if (days < 60) [count, unit] = [Math.round(days / 7), 'week'];
@@ -98,20 +97,21 @@ function hourSpan(seconds) {
 }
 
 // "In 40 h or 3 months", "Due now", "12 h overdue"
-export function serviceWhen(service, now = Date.now()) {
+export function serviceWhen(service, today = localDate()) {
   const left = service.remaining;
-  const timeLeft = service.dueAt ? Date.parse(service.dueAt) - now : null;
+  const daysLeft = service.dueOn
+    ? Math.round((Date.parse(service.dueOn) - Date.parse(today)) / 86400000)
+    : null;
   if (service.state === 'due') {
     const over = [];
     if (left !== null && left <= -HOUR / 10) over.push(hourSpan(-left));
-    if (timeLeft !== null && timeLeft <= -86400000) {
-      over.push(calendarSpan(-timeLeft));
-    }
+    if (daysLeft !== null && daysLeft < 0) over.push(calendarSpan(-daysLeft));
     return over.length ? `Overdue by ${over.join(' and ')}` : 'Due now';
   }
   const spans = [];
   if (left !== null) spans.push(hourSpan(left));
-  if (timeLeft !== null) spans.push(calendarSpan(timeLeft));
+  // Not due yet on the boat, even if this device is a day ahead.
+  if (daysLeft !== null) spans.push(calendarSpan(Math.max(1, daysLeft)));
   return `In ${spans.join(' or ')}`;
 }
 

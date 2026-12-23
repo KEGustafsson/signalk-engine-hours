@@ -60,6 +60,10 @@
           <button type="button" class="button" data-reset>Reset trip</button>
           <button type="button" class="undo" data-undo></button>
         </div>
+        <p class="unsent" data-unsent>
+          Kept from another detection setting. Its hours and reminders aren’t
+          sent to Signal K.
+        </p>
         <section class="services">
           <header>
             <h3>Service</h3>
@@ -149,7 +153,7 @@
           </label>
           <label>
             Last done on
-            <input id="service-done-date" type="date" />
+            <input id="service-done-date" type="date" min="1900-01-01" />
           </label>
         </div>
         <p id="service-editor-error" class="error" role="alert"></p>

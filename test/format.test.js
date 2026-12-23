@@ -61,34 +61,36 @@ describe('web app formatting', function () {
   });
 
   it('says when service is due', function () {
-    const now = Date.parse('2026-06-01T00:00:00Z');
-    const when = (state, hours, days) =>
+    const when = (state, hours, dueOn = null) =>
       format.serviceWhen(
-        {
-          state,
-          remaining: hours === null ? null : hours * 3600,
-          dueAt:
-            days === null ? null : new Date(now + days * 864e5).toISOString(),
-        },
-        now,
+        { state, remaining: hours === null ? null : hours * 3600, dueOn },
+        '2026-06-01',
       );
-    assert.equal(when('ok', 40.9, null), 'In 40 h');
-    assert.equal(when('soon', 9.57, 90), 'In 9.5 h or 3 months');
-    assert.equal(when('ok', null, 21), 'In 3 weeks');
-    assert.equal(when('ok', null, 1), 'In 1 day');
-    assert.equal(when('due', 0, null), 'Due now');
-    assert.equal(when('due', -12, 40), 'Overdue by 12 h');
-    assert.equal(when('due', -12, -3), 'Overdue by 12 h and 3 days');
+    const number = new Intl.NumberFormat().format(9.5); // "9,5" in many languages
+    assert.equal(when('ok', 40.9), 'In 40 h');
+    assert.equal(
+      when('soon', 9.57, '2026-08-30'),
+      `In ${number} h or 3 months`,
+    );
+    assert.equal(when('ok', null, '2026-06-22'), 'In 3 weeks');
+    assert.equal(when('ok', null, '2026-06-02'), 'In 1 day');
+    // This device is a day ahead of the boat.
+    assert.equal(when('ok', null, '2026-06-01'), 'In 1 day');
+    assert.equal(when('due', 0), 'Due now');
+    assert.equal(when('due', null, '2026-06-01'), 'Due now');
+    assert.equal(when('due', -12, '2026-07-11'), 'Overdue by 12 h');
+    assert.equal(when('due', -12, '2026-05-29'), 'Overdue by 12 h and 3 days');
   });
 
   it('puts the most urgent service first', function () {
     const order = [
       { id: 'a', state: 'ok', progress: 0.2 },
-      { id: 'b', state: 'due', progress: 1 },
+      { id: 'b', state: 'due', progress: 1.1 },
+      { id: 'e', state: 'due', progress: 1.6 },
       { id: 'c', state: 'ok', progress: 0.8 },
       { id: 'd', state: 'soon', progress: 0.95 },
     ].sort(format.byUrgency);
-    assert.equal(order.map((s) => s.id).join(''), 'bdca');
+    assert.equal(order.map((s) => s.id).join(''), 'ebdca');
   });
 
   it('reads optional intervals', function () {

@@ -6,6 +6,7 @@ import {
   removeEngine,
   removeService,
   resetTripHours,
+  restoreService,
   undoServiceDone,
   undoTripReset,
   updateEngine,
@@ -142,6 +143,7 @@ function createCard(path) {
         'add',
         'none',
         'services',
+        'unsent',
       ].map((name) => [name, part(name)]),
     ),
   };
@@ -260,6 +262,8 @@ function renderCard(engine, label) {
   if (engine.running) last = 'Counting now';
   else if (engine.lastRun) last = `Last ran ${ago(engine.lastRun)}`;
   setText(parts.last, last);
+
+  parts.unsent.hidden = engine.publishes;
 
   const { lastTrip } = engine;
   parts.undo.hidden = !access.trip || !lastTrip;
@@ -627,7 +631,7 @@ function openServiceEditor(engine, service = null) {
     hours: service?.everyHours ?? '',
     months: service?.everyMonths ?? '',
     'done-hours': editableHours(service ? service.doneRunTime : engine.runTime),
-    'done-date': localDate(service ? new Date(service.doneAt) : new Date()),
+    'done-date': service ? service.doneOn : localDate(),
   };
   serviceEdit = { engine, service, initial };
   $('service-editor-title').textContent = service
@@ -695,7 +699,8 @@ function readServiceForm() {
   }
   // More than a rounding error above the total. Correcting the total later would
   // move the reminder too, so that comes first.
-  const total = serviceEdit.engine.runTime;
+  const { engine } = cards.get(serviceEdit.engine.path) || serviceEdit;
+  const total = engine.runTime;
   if (newHours && parseHours(value('done-hours')) > total + 60) {
     return {
       field: 'done-hours',
@@ -705,11 +710,13 @@ function readServiceForm() {
   if (!value('done-date')) {
     return { field: 'done-date', problem: 'Choose when it was last done.' };
   }
-  if (
-    value('done-date') !== serviceEdit.initial['done-date'] &&
-    !(new Date(`${value('done-date')}T00:00:00`) <= new Date())
-  ) {
-    return { field: 'done-date', problem: 'Choose today or an earlier day.' };
+  if (value('done-date') !== serviceEdit.initial['done-date']) {
+    if (value('done-date') < $('service-done-date').min) {
+      return { field: 'done-date', problem: 'Check the year.' };
+    }
+    if (value('done-date') > localDate()) {
+      return { field: 'done-date', problem: 'Choose today or an earlier day.' };
+    }
   }
   return { service: { name, everyHours, everyMonths } };
 }
@@ -725,9 +732,8 @@ function readServiceDone() {
   const done = {};
   if (newHours) done.runTime = parseHours(value('done-hours'));
   else if (service) done.runTime = service.doneRunTime;
-  if (newDate) {
-    done.date = new Date(`${value('done-date')}T12:00:00`).toISOString();
-  } else if (service) done.date = service.doneAt;
+  if (newDate) done.date = value('done-date');
+  else if (service) done.date = service.doneOn;
   return done;
 }
 
@@ -769,14 +775,12 @@ $('service-editor-remove').addEventListener('click', async () => {
     name: 'service-editor',
     isOpen: () => serviceEdit === session,
     send: () => removeService(engine, service.id),
-    done: ({ engine: latest, removed }) => {
-      const { name, everyHours, everyMonths, doneRunTime, doneAt } = removed;
+    done: ({ engine: latest }) => {
       const restore = async () => {
-        const done = { runTime: doneRunTime, date: doneAt };
-        await addService(latest, { name, everyHours, everyMonths, done });
-        return `${name} reminder restored`;
+        await restoreService(latest, service.id);
+        return `${service.name} reminder restored`;
       };
-      showToast(`${name} reminder removed`, () =>
+      showToast(`${service.name} reminder removed`, () =>
         runUndo(`${engine.path} ${service.id}`, restore),
       );
     },

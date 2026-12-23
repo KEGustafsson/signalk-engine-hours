@@ -69,6 +69,8 @@ module.exports = function createPlugin(app) {
   // notification path -> message shown there now, so only changes are sent. Kept
   // while the plugin is stopped, because the server keeps showing them.
   const notified = new Map();
+  // engine -> the reminder that was removed last, to put it back on request.
+  const removedService = new WeakMap();
   let serviceTimer = null;
   let staleAfterMs = 0;
   let monitorPath = '';
@@ -378,6 +380,9 @@ module.exports = function createPlugin(app) {
           ? { id: engine.lastTrip.id, runTime: engine.lastTrip.runTime }
           : null,
       revision: engine.revision,
+      // An engine can be stored twice, by its revolutions and by its state. Only
+      // one of the two is sent to Signal K.
+      publishes: isPublisher(engine),
       running: isRunning(engine),
       lastRun: engine.runTime > 0 ? engine.time : null,
       services: engine.services.map((service) =>
@@ -1103,13 +1108,27 @@ module.exports = function createPlugin(app) {
       '/engines/:path/services/:service',
       withService((service, engine, req, res) => {
         const services = engine.services.filter((item) => item !== service);
-        const removed = describeService(service, engine.runTime, Date.now());
-        return saveEngine(
-          res,
-          engine,
-          { services, revision: newId() },
-          { removed },
-        );
+        removedService.set(engine, service);
+        return saveEngine(res, engine, { services, revision: newId() });
+      }),
+    );
+
+    // Puts back the reminder that was just removed, as it was. The revision shows
+    // that nobody has edited the engine since.
+    router.post(
+      '/engines/:path/services/:service/restore',
+      changeRevision((engine, req, res) => {
+        const service = removedService.get(engine);
+        if (!service || service.id !== req.params.service) {
+          res.status(404).json({ message: 'Reminder not found' });
+          return undefined;
+        }
+        if (engine.services.some((item) => item.id === service.id)) {
+          res.status(409).json({ message: 'It has changed meanwhile' });
+          return undefined;
+        }
+        const services = [...engine.services, service];
+        return saveEngine(res, engine, { services, revision: newId() });
       }),
     );
 
@@ -1123,7 +1142,7 @@ module.exports = function createPlugin(app) {
           (item) => item.id === req.params.service,
         );
         if (!service) return null;
-        const { doneId, doneRunTime, doneAt, lastDone } = service;
+        const { doneId, doneRunTime, doneOn, lastDone } = service;
         const set = (interval) => ({
           services: replaceService(engine, service, interval),
         });
@@ -1135,22 +1154,34 @@ module.exports = function createPlugin(app) {
               newInterval(parseDone({}, engine, Date.now()), {
                 id: doneId,
                 doneRunTime,
-                doneAt,
+                doneOn,
+                endedAt: new Date().toISOString(),
               }),
             ),
-          // The interval started when the one before it was marked done.
           takeBack: () =>
-            isRecent(doneAt)
+            isRecent(lastDone.endedAt)
               ? set(
                   newInterval({
                     doneRunTime: lastDone.doneRunTime,
-                    doneAt: lastDone.doneAt,
+                    doneOn: lastDone.doneOn,
                   }),
                 )
               : null,
         };
       },
     );
+
+    // A list from before the detection setting was changed names an engine by its
+    // old path. It means the engine that has moved, which must keep its reminders.
+    function hasMoved(path, engine, sent) {
+      const match = path.match(MONITORED_PATH);
+      return (
+        !!match &&
+        engine.path === monitorPath.replace('*', match[1]) &&
+        MONITORED_PATH.test(engine.path) &&
+        !sent.has(engine.path)
+      );
+    }
 
     // Original whole-list API, kept for existing integrations. PUT replaces the list
     // with the values as sent; the routes above change one thing at a time.
@@ -1194,8 +1225,13 @@ module.exports = function createPlugin(app) {
           const before = [...run.paths];
           const edits = new Map();
           const added = [];
-          paths.forEach((p) => {
-            const engine = before.find((item) => item.path === p.path);
+          // In the order sent, then the ones first seen meanwhile.
+          const order = new Map(paths.map((p, index) => [p.path, index]));
+          paths.forEach((p, index) => {
+            const engine =
+              before.find((item) => item.path === p.path) ||
+              before.find((item) => hasMoved(p.path, item, order));
+            if (engine) order.set(engine.path, index);
             const { runTime, runTimeTrip } = p;
             if (engine) {
               // Whether and when it ran is for the engine to report. Clients that
@@ -1241,8 +1277,6 @@ module.exports = function createPlugin(app) {
               ...before.filter((item) => edits.has(item)),
               ...list.paths,
             ];
-            // In the order sent, then the ones first seen meanwhile.
-            const order = new Map(paths.map((p, index) => [p.path, index]));
             const rank = ({ path }) =>
               order.has(path) ? order.get(path) : paths.length;
             return kept.sort((a, b) => rank(a) - rank(b));

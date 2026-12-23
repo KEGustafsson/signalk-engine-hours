@@ -84,6 +84,8 @@ export const updateService = (engine, id, service) =>
   request(revisionUrl(engine, `/services/${id}`), 'PUT', service);
 export const removeService = (engine, id) =>
   request(revisionUrl(engine, `/services/${id}`), 'DELETE');
+export const restoreService = (engine, id) =>
+  request(revisionUrl(engine, `/services/${id}/restore`), 'POST');
 export const markServiceDone = (path, id, doneId) =>
   request(`${serviceUrl(path, id)}/done`, 'POST', { doneId });
 export const undoServiceDone = (path, id, doneId) =>
