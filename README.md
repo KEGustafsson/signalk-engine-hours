@@ -51,7 +51,7 @@ The HTTP API is under `/plugins/signalk-engine-hours`. Durations are in seconds 
 - `revision` changes with every edit, not with a trip reset.
 - A reset of any other trip, an edit of an older revision and a new trip value for an older trip are answered with 409.
 
-`PUT /hours` sets names and hours. Leave the `seen` values from `GET /hours` in the list, and hours counted since you read it are kept. Whether and when an engine ran comes from the engine alone, so `running` and `time` are ignored for known engines. A trip value other than the current one starts a new trip and ends the undo; use `PATCH` to change only a name or a total.
+`PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
 
 Before going back to 1.7.0 or older, keep a copy of `engines.json` from the plugin's data directory. Older versions drop names and undo information. They also don't move hours between `revolutions` and `state`, so keep the setting that the hours are stored under or rename the `path` in the file while the server is stopped.
 

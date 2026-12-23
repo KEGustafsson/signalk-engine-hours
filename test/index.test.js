@@ -1479,52 +1479,19 @@ describe('signalk-engine-hours plugin', function () {
         }
       });
 
-      describe('PUT /hours with a list that was read earlier', function () {
-        async function readThenRun() {
-          run(MAIN, 100);
-          const list = await new Promise((json) => {
-            routes['GET /hours']({}, { json });
-          });
-          deltaCallback(makeDelta(MAIN, 100, ts(150)));
-          return JSON.parse(JSON.stringify(list));
-        }
+      it('sets hours as they are sent with PUT /hours, again and again', async function () {
+        run(MAIN, 100);
+        const list = { paths: [{ path: MAIN, runTime: 5000, runTimeTrip: 7 }] };
         const counters = async () => {
           const [{ runTime, runTimeTrip }] = await listed();
           return [runTime, runTimeTrip];
         };
-
-        it('keeps what was counted since if nothing was edited', async function () {
-          const list = await readThenRun();
-          const id = await tripId();
-          assert.equal(await put(list), 'OK');
-          assert.deepEqual(await counters(), [150, 150]);
-          assert.equal(await tripId(), id);
-        });
-
-        it('adds what was counted since to edited hours', async function () {
-          const list = await readThenRun();
-          Object.assign(list.paths[0], { runTime: 5000, runTimeTrip: 0 });
-          await put(list);
-          assert.deepEqual(await counters(), [5050, 50]);
-        });
-
-        it('leaves a trip alone that was reset since', async function () {
-          const list = await readThenRun();
-          await reset(await tripId());
-          list.paths[0].runTime = 5000;
-          await put(list);
-          assert.deepEqual(await counters(), [5050, 0]);
-        });
-
-        it('takes the hours as they are from clients that drop `seen`', async function () {
-          const list = await readThenRun();
-          delete list.paths[0].seen;
-          await put(list);
-          assert.deepEqual(await counters(), [100, 100]);
-          list.paths[0].seen = { runTime: 'x', runTimeTrip: -1 };
-          await put(list);
-          assert.deepEqual(await counters(), [100, 100]);
-        });
+        assert.equal(await put(list), 'OK');
+        assert.deepEqual(await counters(), [5000, 7]);
+        deltaCallback(makeDelta(MAIN, 100, ts(150)));
+        assert.deepEqual(await counters(), [5050, 57]);
+        assert.equal(await put(list), 'OK');
+        assert.deepEqual(await counters(), [5000, 7]);
       });
 
       it('keeps the undo when PUT /hours leaves the trip as it is', async function () {
