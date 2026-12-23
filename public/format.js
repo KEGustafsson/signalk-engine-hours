@@ -76,6 +76,14 @@ export function parseHours(text) {
   return Math.round(Number(value.replace(',', '.')) * HOUR);
 }
 
+// The same for when a job was last done. That can be below zero, after the total
+// was corrected to less than the engine has run since.
+export function parseDoneHours(text) {
+  const [, minus, rest] = String(text).match(/^\s*(-?)(.*)$/s);
+  const seconds = parseHours(rest);
+  return minus && seconds !== null ? -seconds : seconds;
+}
+
 // The value shown in an edit field; two decimals is about half a minute.
 export function editableHours(seconds) {
   return String(Math.round(((Number(seconds) || 0) / HOUR) * 100) / 100);

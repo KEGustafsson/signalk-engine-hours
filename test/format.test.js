@@ -111,4 +111,14 @@ describe('web app formatting', function () {
       assert.equal(parseHours(text), null, text),
     );
   });
+
+  it('reads when a job was last done, also below zero', function () {
+    const { parseDoneHours } = format;
+    assert.equal(parseDoneHours('4213,5'), 15168600);
+    assert.equal(parseDoneHours(' -1.5 '), -5400);
+    assert.equal(parseDoneHours('-1:30'), -5400);
+    ['', '-', '--1', 'abc'].forEach((text) =>
+      assert.equal(parseDoneHours(text), null, text),
+    );
+  });
 });

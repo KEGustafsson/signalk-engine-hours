@@ -1677,6 +1677,48 @@ describe('signalk-engine-hours plugin', function () {
         return [engine.runTime, engine.runTimeTrip];
       }
 
+      it('moves reminders to a new monitored entry once that can be saved', async function () {
+        write.resetBehavior();
+        write.callThrough();
+        const other = 'propulsion.gen.state';
+        const monitored = 'propulsion.gen.revolutions';
+        await legacyPut([{ path: other, runTime: 7200, runTimeTrip: 0 }]);
+        const add = (enginePath, name) =>
+          call('POST /engines/:path/services', {
+            path: enginePath,
+            body: { name, everyMonths: 12, done: { date: '2020-01-01' } },
+          });
+        await add(other, 'Oil');
+        const states = () =>
+          app.handleMessage
+            .getCalls()
+            .flatMap((c) => c.args[1].updates[0].values || [])
+            .filter((v) => /^notifications/.test(v.path))
+            .map((v) => [v.path.split('.').pop(), v.value.state]);
+        const names = async () =>
+          Object.fromEntries(
+            (await listed()).map((e) => [e.path, e.services.map((i) => i.id)]),
+          );
+
+        const failMove = hold();
+        run(monitored, 60);
+        await settle();
+        failMove();
+        await settle();
+        assert.deepEqual((await names())[other], ['oil']);
+        // Asking to add one tries again.
+        assert.equal((await add(monitored, 'Belt')).status, 409);
+        await settle();
+        assert.equal((await add(monitored, 'Belt')).status, 200);
+        assert.deepEqual((await names())[monitored], ['oil', 'belt']);
+        assert.deepEqual((await names())[other], []);
+        // The warning never went away.
+        assert.deepEqual(states(), [
+          ['oil', 'warn'],
+          ['belt', 'warn'],
+        ]);
+      });
+
       it('can still put a reminder back if removing the next one failed', async function () {
         write.resetBehavior();
         write.callThrough();
@@ -2591,8 +2633,8 @@ describe('signalk-engine-hours plugin', function () {
           assert.equal(from.path, OTHER);
           assert.deepEqual(from.services, []);
           assert.equal(to.services[0].doneId, services[0].doneId);
-          // Done at the engine's total before, and so it is now.
-          assert.equal(to.services[0].doneRunTime, to.runTime);
+          // It has run a minute since, which counts.
+          assert.deepEqual([to.services[0].doneRunTime, to.runTime], [0, 60]);
           assert.deepEqual(notifications(), ['warn']);
           const file = await fs.readFile(path.join(tmpDir, 'engines.json'));
           const saved = JSON.parse(file).engines.paths;
@@ -2606,6 +2648,59 @@ describe('signalk-engine-hours plugin', function () {
             body: reminder,
           });
           assert.equal(status, 409);
+        });
+
+        it('can be put back after another entry took over', async function () {
+          await put([{ path: OTHER, runTime: 7200, runTimeTrip: 0 }]);
+          const add = (enginePath, name) =>
+            call(`POST ${SERVICES}`, {
+              path: enginePath,
+              body: { name, everyHours: 10, done: { runTime: 3600 } },
+            });
+          await add(OTHER, 'Oil');
+          await call(`DELETE ${SERVICES}/:service`, {
+            path: OTHER,
+            service: 'oil',
+          });
+          run(MAIN, 60);
+          await new Promise((r) => setTimeout(r, 50));
+          const [from, to] = await listed();
+          assert.equal(from.removedService, null);
+          assert.deepEqual(to.removedService, { id: 'oil', name: 'Oil' });
+          const { body } = await call(`POST ${SERVICES}/:service/restore`, {
+            path: MAIN,
+            service: 'oil',
+          });
+          // Nine of the ten hours were left, and it has run a minute since.
+          assert.equal(body.engine.services[0].remaining, 9 * 3600 - 60);
+        });
+
+        it('move before others can be added next to them', async function () {
+          await put([{ path: OTHER, runTime: 7200, runTimeTrip: 0 }]);
+          const add = async (enginePath, name) =>
+            call(`POST ${SERVICES}`, {
+              path: enginePath,
+              query: {
+                revision: (await listed()).find((e) => e.path === enginePath)
+                  .revision,
+              },
+              body: { name, everyHours: 10 },
+            });
+          // Queued: adding Oil, then Belt to the entry that appears meanwhile.
+          const oil = add(OTHER, 'Oil');
+          await new Promise(setImmediate);
+          run(MAIN, 60);
+          const belt = add(MAIN, 'Belt');
+          assert.deepEqual(
+            [(await oil).status, (await belt).status],
+            [200, 409],
+          );
+          await new Promise((r) => setTimeout(r, 50));
+          await add(MAIN, 'Belt');
+          assert.deepEqual(
+            (await listed()).map((e) => e.services.map(({ id }) => id)),
+            [[], ['oil', 'belt']],
+          );
         });
 
         it('count toward the number of engines that can be sent', async function () {

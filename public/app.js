@@ -20,6 +20,7 @@ import {
   editableHours,
   engineName,
   meterDigits,
+  parseDoneHours,
   parseHours,
   parseInterval,
   serviceWhen,
@@ -723,7 +724,7 @@ function readServiceForm() {
     return { field: 'hours', problem: 'Fill in hours, months or both.' };
   }
   const newHours = value('done-hours') !== serviceEdit.initial['done-hours'];
-  if (newHours && parseHours(value('done-hours')) === null) {
+  if (newHours && parseDoneHours(value('done-hours')) === null) {
     return {
       field: 'done-hours',
       problem: 'Type hours, like 1250.5 or 1250:30.',
@@ -733,7 +734,7 @@ function readServiceForm() {
   // move the reminder too, so that comes first.
   const { engine } = cards.get(serviceEdit.engine.path) || serviceEdit;
   const total = engine.runTime;
-  if (newHours && parseHours(value('done-hours')) > total + 60) {
+  if (newHours && parseDoneHours(value('done-hours')) > total + 60) {
     return {
       field: 'done-hours',
       problem: `The engine has only run ${duration(total)}. If that’s wrong, correct its total with Edit engine first.`,
@@ -762,7 +763,7 @@ function readServiceDone() {
   const newDate = value('done-date') !== initial['done-date'];
   if (!newHours && !newDate) return undefined;
   const done = {};
-  if (newHours) done.runTime = parseHours(value('done-hours'));
+  if (newHours) done.runTime = parseDoneHours(value('done-hours'));
   else if (service) done.runTime = service.doneRunTime;
   if (newDate) done.date = value('done-date');
   else if (service) done.date = service.doneOn;
