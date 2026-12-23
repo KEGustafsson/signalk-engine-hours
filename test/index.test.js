@@ -1677,46 +1677,65 @@ describe('signalk-engine-hours plugin', function () {
         return [engine.runTime, engine.runTimeTrip];
       }
 
-      it('moves reminders to a new monitored entry once that can be saved', async function () {
+      it('moves reminders to a new monitored entry even while saving fails', async function () {
         write.resetBehavior();
         write.callThrough();
-        const other = 'propulsion.gen.state';
-        const monitored = 'propulsion.gen.revolutions';
-        await legacyPut([{ path: other, runTime: 7200, runTimeTrip: 0 }]);
-        const add = (enginePath, name) =>
-          call('POST /engines/:path/services', {
-            path: enginePath,
-            body: { name, everyMonths: 12, done: { date: '2020-01-01' } },
-          });
-        await add(other, 'Oil');
+        const names = async () =>
+          Object.fromEntries(
+            (await listed()).map((e) => [e.path, e.services.map((i) => i.id)]),
+          );
         const states = () =>
           app.handleMessage
             .getCalls()
             .flatMap((c) => c.args[1].updates[0].values || [])
             .filter((v) => /^notifications/.test(v.path))
-            .map((v) => [v.path.split('.').pop(), v.value.state]);
-        const names = async () =>
-          Object.fromEntries(
-            (await listed()).map((e) => [e.path, e.services.map((i) => i.id)]),
-          );
+            .map((v) => [v.path.split('.')[2], v.value.state]);
+        const entry = (id, leaf) => `propulsion.${id}.${leaf}`;
+        const add = (enginePath) =>
+          call('POST /engines/:path/services', {
+            path: enginePath,
+            body: {
+              name: 'Oil',
+              everyMonths: 12,
+              done: { date: '2020-01-01' },
+            },
+          });
+        await legacyPut(
+          ['a', 'b'].map((id) => ({
+            path: entry(id, 'state'),
+            runTime: 7200,
+            runTimeTrip: 0,
+          })),
+        );
+        await add(entry('a', 'state'));
+        await add(entry('b', 'state'));
 
-        const failMove = hold();
-        run(monitored, 60);
+        // Both take over while a change to the first is being saved, and fails.
+        const failSave = hold();
+        const edit = call('PATCH /engines/:path', {
+          path: entry('a', 'state'),
+          body: { name: 'Port' },
+        });
         await settle();
-        failMove();
-        await settle();
-        assert.deepEqual((await names())[other], ['oil']);
-        // Asking to add one tries again.
-        assert.equal((await add(monitored, 'Belt')).status, 409);
-        await settle();
-        assert.equal((await add(monitored, 'Belt')).status, 200);
-        assert.deepEqual((await names())[monitored], ['oil', 'belt']);
-        assert.deepEqual((await names())[other], []);
-        // The warning never went away.
+        run(entry('a', 'revolutions'), 60);
+        run(entry('b', 'revolutions'), 60);
+        failSave();
+        assert.equal((await edit).status, 500);
+        const moved = {
+          [entry('a', 'state')]: [],
+          [entry('b', 'state')]: [],
+          [entry('a', 'revolutions')]: ['oil'],
+          [entry('b', 'revolutions')]: ['oil'],
+        };
+        assert.deepEqual(await names(), moved);
+        // No warning went away meanwhile.
         assert.deepEqual(states(), [
-          ['oil', 'warn'],
-          ['belt', 'warn'],
+          ['a', 'warn'],
+          ['b', 'warn'],
         ]);
+        await plugin.stop();
+        await start(defaultOptions);
+        assert.deepEqual(await names(), moved);
       });
 
       it('can still put a reminder back if removing the next one failed', async function () {
@@ -2636,18 +2655,19 @@ describe('signalk-engine-hours plugin', function () {
           // It has run a minute since, which counts.
           assert.deepEqual([to.services[0].doneRunTime, to.runTime], [0, 60]);
           assert.deepEqual(notifications(), ['warn']);
-          const file = await fs.readFile(path.join(tmpDir, 'engines.json'));
-          const saved = JSON.parse(file).engines.paths;
-          assert.deepEqual(
-            saved.map((e) => e.services.length),
-            [0, 1],
-          );
           // Adding one to the entry that isn't sent would bring back two sets.
           const { status } = await call(`POST ${SERVICES}`, {
             path: OTHER,
             body: reminder,
           });
           assert.equal(status, 409);
+          await plugin.stop();
+          const file = await fs.readFile(path.join(tmpDir, 'engines.json'));
+          const saved = JSON.parse(file).engines.paths;
+          assert.deepEqual(
+            saved.map((e) => e.services.length),
+            [0, 1],
+          );
         });
 
         it('can be put back after another entry took over', async function () {
@@ -2701,6 +2721,23 @@ describe('signalk-engine-hours plugin', function () {
             (await listed()).map((e) => e.services.map(({ id }) => id)),
             [[], ['oil', 'belt']],
           );
+        });
+
+        it('count what was run while the plugin was loading', async function () {
+          run(MAIN, 60);
+          await addOil();
+          await put([
+            { path: MAIN, runTime: 7200, runTimeTrip: 0 },
+            { path: OTHER, runTime: 100, runTimeTrip: 0 },
+          ]);
+          const [{ services }] = await listed();
+          await plugin.stop();
+          plugin.start({ monitorPath: 'propulsion.*.state' });
+          deltaCallback(makeDelta(OTHER, 'started', ts(0)));
+          deltaCallback(makeDelta(OTHER, 'started', ts(60)));
+          const [, to] = await listed();
+          assert.equal(to.runTime, 160);
+          assert.equal(to.services[0].remaining, services[0].remaining - 60);
         });
 
         it('count toward the number of engines that can be sent', async function () {

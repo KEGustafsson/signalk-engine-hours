@@ -70,9 +70,11 @@ module.exports = function createPlugin(app) {
   // notification path -> message shown there now, so only changes are sent. Kept
   // while the plugin is stopped, because the server keeps showing them.
   const notified = new Map();
-  // engine -> seconds counted in this session. A new entry may have run before
-  // the engine's reminders have moved to it.
-  const ran = new WeakMap();
+  // engine -> its total before it counted anything, until settleReminders() has
+  // looked at it.
+  const startTotals = new WeakMap();
+  // Lists with a change that is being saved, and applied after that.
+  const changing = new WeakSet();
   let serviceTimer = null;
   let staleAfterMs = 0;
   let monitorPath = '';
@@ -286,6 +288,7 @@ module.exports = function createPlugin(app) {
     stored.forEach((engine) => {
       const counted = live.find((item) => item.path === engine.path);
       if (counted) {
+        startTotals.set(engine, engine.runTime);
         addCounted(engine, counted, counted.runTime, counted.runTimeTrip);
       }
     });
@@ -331,6 +334,7 @@ module.exports = function createPlugin(app) {
       });
       return next;
     };
+    changing.add(list);
     return queueSave(async () => {
       await save({ ...list, paths: arrange(list.paths).map(edited) });
       edits.forEach((values, engine) => Object.assign(engine, edited(engine)));
@@ -349,6 +353,10 @@ module.exports = function createPlugin(app) {
         if (engines === list) scheduleDebouncedWrite();
         else unsaved.add(list);
       });
+    }).finally(() => {
+      changing.delete(list);
+      // eslint-disable-next-line no-use-before-define -- they call each other
+      if (engines === list) checkAllServices();
     });
   }
 
@@ -471,10 +479,11 @@ module.exports = function createPlugin(app) {
   }
 
   // An engine can be stored twice, by its revolutions and by its state. Its
-  // reminders belong to the entry that is sent to Signal K. This returns the edits
-  // that move them there after another entry has taken over.
-  function strayReminders() {
-    const edits = new Map();
+  // reminders belong to the entry that is sent to Signal K. This moves them there
+  // after another entry has taken over, and returns whether it moved any. They
+  // are saved together with the hours, so they can't be half moved.
+  function settleReminders() {
+    let moved = false;
     engines.paths.forEach((from) => {
       const removed = restorable(from);
       if (isPublisher(from) || !(from.services.length || removed)) return;
@@ -482,12 +491,12 @@ module.exports = function createPlugin(app) {
       const to = engines.paths.find(
         (item) => item.path.split('.')[1] === id && isPublisher(item),
       );
-      if (to.services.length || edits.has(to)) return;
+      if (to.services.length) return;
       // The hours left stay the same, less what it has run since it took over.
-      const start = to.runTime - (ran.get(to) || 0);
-      const move = (services) => shiftServices(services, start - from.runTime);
+      const total = startTotals.has(to) ? startTotals.get(to) : to.runTime;
+      const move = (services) => shiftServices(services, total - from.runTime);
       const revision = newId();
-      edits.set(to, {
+      Object.assign(to, {
         services: move(from.services),
         revision,
         removed: removed && {
@@ -496,13 +505,20 @@ module.exports = function createPlugin(app) {
           removedAt: from.removed.removedAt,
         },
       });
-      edits.set(from, { services: [], revision: newId(), removed: null });
+      Object.assign(from, { services: [], revision: newId(), removed: null });
+      moved = true;
     });
-    return edits;
+    engines.paths.forEach((engine) => startTotals.delete(engine));
+    return moved;
   }
 
   // Updates every reminder's notification and clears those of removed ones.
-  function notifyAll() {
+  function checkAllServices() {
+    if (!ready) return; // done at the end of loading
+    // A change that is applied later may still give reminders to the old entry.
+    // saveChange() comes back here.
+    if (changing.has(engines)) return;
+    if (settleReminders()) scheduleDebouncedWrite();
     engines.paths.forEach(checkServices);
     const current = new Set(
       engines.paths
@@ -522,27 +538,6 @@ module.exports = function createPlugin(app) {
           app.debug(`Notifying failed: ${err.message}`); // tried again hourly
         }
       });
-  }
-
-  // Moves reminders to the entry that sends them, if needed, and updates their
-  // notifications.
-  function checkAllServices() {
-    if (!ready) return; // done at the end of loading
-    if (!strayReminders().size) {
-      notifyAll();
-      return;
-    }
-    // Nothing is cleared until the move has worked.
-    engines.paths.forEach(checkServices);
-    const list = engines;
-    lastChange = lastChange
-      .then(async () => {
-        if (engines !== list) return;
-        await saveChange(strayReminders());
-        if (engines === list) notifyAll();
-      })
-      // Tried again hourly, and when somebody adds a reminder.
-      .catch((err) => app.debug(`Moving reminders failed: ${err.message}`));
   }
 
   // Shown next to the plugin in the server's admin UI.
@@ -711,10 +706,8 @@ module.exports = function createPlugin(app) {
         // Stamped with now, like every re-send. The hours may have been edited
         // while the plugin was restarting.
         list.paths.forEach((engine) => reportData(engine, { stampNow: true }));
-        const moves = strayReminders(); // nothing else is being saved yet
-        moves.forEach((values, engine) => Object.assign(engine, values));
-        outdated = outdated || moves.size > 0;
-        notifyAll();
+        outdated = settleReminders() || outdated;
+        checkAllServices();
         updateStatus();
       })
       // Also if stopped meanwhile: the next run may monitor the other path.
@@ -769,6 +762,7 @@ module.exports = function createPlugin(app) {
               app.debug('new engine');
               isNew = true;
               engine = newEngine(v.path);
+              startTotals.set(engine, 0);
               engines.paths.push(engine);
             }
 
@@ -796,7 +790,6 @@ module.exports = function createPlugin(app) {
                 );
               }
               engine.runTime += elapsedSeconds;
-              ran.set(engine, (ran.get(engine) || 0) + elapsedSeconds);
               engine.runTimeTrip += elapsedSeconds;
               app.debug('increment engine hours', {
                 elapsedSeconds,
@@ -1136,10 +1129,7 @@ module.exports = function createPlugin(app) {
     // For adding reminders, which only the entry sent to Signal K can have.
     const changeReminders = (handler) =>
       changeRevision((engine, req, res) => {
-        if (isPublisher(engine) && !strayReminders().has(engine)) {
-          return handler(engine, req, res);
-        }
-        checkAllServices(); // moves them now if that failed before
+        if (isPublisher(engine)) return handler(engine, req, res);
         res.status(409).json({ message: 'Its other entry has the reminders' });
         return undefined;
       });

@@ -754,19 +754,19 @@ function readServiceForm() {
   return { service: { name, everyHours, everyMonths } };
 }
 
-// When it was last done, or undefined if that wasn't changed. An untouched
-// field keeps its exact stored value.
+// When it was last done, or undefined if that wasn't changed. Untouched hours
+// keep their exact value: the stored one, or the engine's total for a new job.
 function readServiceDone() {
   const { service, initial } = serviceEdit;
   const value = (field) => $(`service-${field}`).value;
   const newHours = value('done-hours') !== initial['done-hours'];
   const newDate = value('done-date') !== initial['done-date'];
-  if (!newHours && !newDate) return undefined;
+  if (service && !newHours && !newDate) return undefined;
   const done = {};
   if (newHours) done.runTime = parseDoneHours(value('done-hours'));
   else if (service) done.runTime = service.doneRunTime;
-  if (newDate) done.date = value('done-date');
-  else if (service) done.date = service.doneOn;
+  // The day that is shown, even if it has passed while the dialog was open.
+  done.date = value('done-date');
   return done;
 }
 
