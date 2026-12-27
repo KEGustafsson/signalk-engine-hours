@@ -69,7 +69,14 @@ An engine can be stored twice, by its revolutions and by its state, if the detec
 
 `PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. Engines with reminders stay, because the list doesn't show those: remove them with `DELETE`. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
 
-When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
+Stored hours are never overwritten without keeping them. All files are in `plugin-config-data/signalk-engine-hours` in the server's settings folder:
+
+- `engines.json.backup-<time>` is the file as it was before an update. To go back to it, stop the server, copy the current `engines.json` to another name, and then copy the backup over it. Keep the copy of the current file: only that one has what was counted since the update. If you have changed how engines are detected since then, change that back first.
+- `engines.json.corrupt-<time>` is a file that was damaged, for example by a power failure. The plugin uses the totals it can still read, and the page asks you to check them. Names, trip hours and reminders have to be entered again. Open the file in a text editor to see what is in it, and correct the totals with **Edit engine**. The file has them as `runTime` in seconds, and the page takes hours, so divide by 3600.
+
+If such a copy can't be made, nothing is saved. The page says so whenever hours can't be saved.
+
+When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines, and check that the page doesn't warn that hours aren't being saved. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
 
 Before going back to 1.7.0 or older, keep a copy of `engines.json` from the plugin's data directory. Older versions drop names, reminders and undo information. They also don't move hours between `revolutions` and `state`, so keep the setting that the hours are stored under or rename the `path` in the file while the server is stopped.
 

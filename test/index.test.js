@@ -4,6 +4,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const os = require('os');
 const { dayOf } = require('../lib/dates');
+const { version } = require('../package.json');
 const createPlugin = require('../index');
 
 describe('signalk-engine-hours plugin', function () {
@@ -3119,6 +3120,291 @@ describe('signalk-engine-hours plugin', function () {
         ['propulsion.main.revolutions', 500],
         ['propulsion.main.state', 7],
       ]);
+    });
+  });
+
+  describe('never loses stored hours', function () {
+    const PORT = 'propulsion.port.revolutions';
+    const entries = [
+      { path: PORT, runTime: 4454280.5, runTimeTrip: 7200, running: false },
+      { path: 'propulsion.stbd.revolutions', runTime: 3600000, runTimeTrip: 0 },
+    ].map((entry) => ({ ...entry, time: '2026-10-04T09:15:00.000Z' }));
+    const stored = JSON.stringify({ engines: { paths: entries } });
+    const totals = [4454280.5, 3600000];
+    let routes;
+
+    beforeEach(function () {
+      routes = {};
+      plugin.registerWithRouter(fakeRouter(routes));
+    });
+
+    async function startWith(content) {
+      await fs.writeFile(path.join(tmpDir, 'engines.json'), content);
+      await start(defaultOptions);
+    }
+    const shown = () =>
+      new Promise((json) => {
+        routes['GET /engines']({}, { json });
+      });
+    const hours = async () => (await shown()).engines.map((e) => e.runTime);
+    const rename = ({ path: enginePath, revision }, name) =>
+      new Promise((json) => {
+        routes['PATCH /engines/:path'](
+          { params: { path: enginePath }, query: { revision }, body: { name } },
+          { json, status: () => ({ json }) },
+        );
+      });
+    // The folder is read after the answer. So ask again, for up to 5 seconds.
+    async function showsDamaged(expected, tries = 500) {
+      const { damagedFile } = await shown();
+      if (damagedFile === expected || !tries) {
+        assert.equal(damagedFile, expected);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      await showsDamaged(expected, tries - 1);
+    }
+    // The content of the files kept next to engines.json, by their kind.
+    async function kept(kind) {
+      const names = await fs.readdir(tmpDir);
+      return Promise.all(
+        names
+          .filter((name) => name.startsWith(`engines.json.${kind}-`))
+          .map((name) => fs.readFile(path.join(tmpDir, name), 'utf-8')),
+      );
+    }
+
+    it('keeps the file of an older version as it was', async function () {
+      await startWith(stored);
+      assert.deepEqual(await hours(), totals);
+      assert.deepEqual(await kept('backup'), [stored]);
+      assert.equal((await shown()).damagedFile, null);
+      // Once per update.
+      await plugin.stop();
+      await start(defaultOptions);
+      assert.deepEqual(await hours(), totals);
+      assert.equal((await kept('backup')).length, 1);
+    });
+
+    // Loads the plugin with a function of fs/promises replaced by a stub.
+    function stubFile(name) {
+      const stub = sinon.stub(fs, name);
+      const original = (...args) => stub.wrappedMethod.apply(fs, args);
+      delete require.cache[require.resolve('../index')];
+      // eslint-disable-next-line global-require
+      plugin = require('../index')(app);
+      plugin.registerWithRouter(fakeRouter(routes));
+      return { stub, original, works: () => stub.callsFake(original) };
+    }
+
+    afterEach(function () {
+      sinon.restore();
+      delete require.cache[require.resolve('../index')];
+    });
+
+    it('replaces nothing if the old file cannot be kept', async function () {
+      stubFile('copyFile').stub.rejects(new Error('disk full'));
+      await startWith(stored);
+      assert.deepEqual(await hours(), totals);
+      const { savingBlocked, damagedFile } = await shown();
+      assert.deepEqual([savingBlocked, damagedFile], [true, null]);
+      await assert.rejects(plugin.stop(), /disk full/);
+      const file = path.join(tmpDir, 'engines.json');
+      assert.equal(await fs.readFile(file, 'utf-8'), stored);
+    });
+
+    it('saves nothing before the stored hours are read', async function () {
+      const { stub, original } = stubFile('readFile');
+      let finish;
+      const reading = new Promise((started) => {
+        stub.callsFake(async (...args) => {
+          const content = await original(...args);
+          await new Promise((resolve) => {
+            finish = resolve;
+            started();
+          });
+          return content;
+        });
+      });
+      const file = path.join(tmpDir, 'engines.json');
+      await fs.writeFile(file, stored);
+      const clock = sinon.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      });
+      plugin.start(defaultOptions);
+      // An engine that is off reports as well. Its save would be due in 5 s.
+      deltaCallback(makeDelta(PORT, 0, ts(0)));
+      clock.tick(60000);
+      clock.restore();
+      await reading;
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(await original(file, 'utf-8'), stored);
+      finish();
+      assert.deepEqual(await hours(), totals);
+      await plugin.stop();
+      const { engines } = JSON.parse(await original(file, 'utf-8'));
+      assert.deepEqual(
+        engines.paths.map((e) => e.runTime),
+        totals,
+      );
+    });
+
+    it('names a copy only when it is complete', async function () {
+      const { stub, original } = stubFile('copyFile');
+      const names = [];
+      stub.callsFake(async (from, to) => {
+        await original(from, to);
+        names.push(path.basename(to), ...(await fs.readdir(tmpDir)));
+      });
+      await startWith(stored);
+      assert.deepEqual(names, [
+        'engines.json.tmp',
+        'engines.json',
+        'engines.json.tmp',
+      ]);
+      assert.deepEqual(await kept('backup'), [stored]);
+    });
+
+    it('tells when saving fails, and when it works again', async function () {
+      const { stub, original, works } = stubFile('writeFile');
+      await original(path.join(tmpDir, 'engines.json'), stored);
+      stub.rejects(new Error('disk full'));
+      await start(defaultOptions);
+      // The copy was made, but there was no room left for the new file.
+      assert.deepEqual(await kept('backup'), [stored]);
+      const { savingBlocked, engines } = await shown();
+      assert.equal(savingBlocked, true);
+      works();
+      await rename(engines[0], 'Port');
+      assert.equal((await shown()).savingBlocked, false);
+    });
+
+    it('tries again after a restart if the last save failed', async function () {
+      const { stub, original, works } = stubFile('writeFile');
+      const { monitorPath } = defaultOptions;
+      const content = JSON.stringify({
+        engines: { paths: entries, monitorPath, version },
+      });
+      await original(path.join(tmpDir, 'engines.json'), content);
+      await start(defaultOptions);
+      stub.rejects(new Error('disk full'));
+      deltaCallback(makeDelta(PORT, 100, ts(0)));
+      await assert.rejects(plugin.stop(), /disk full/);
+      await start(defaultOptions);
+      assert.equal((await shown()).savingBlocked, true);
+      await assert.rejects(plugin.stop(), /disk full/);
+      works();
+      await start(defaultOptions);
+      assert.equal((await shown()).savingBlocked, false);
+    });
+
+    const damaged = {
+      'was cut off': [stored.slice(0, -20), totals],
+      'was cut off in a total': [
+        stored.slice(0, stored.indexOf('00000,')),
+        [totals[0], 0],
+      ],
+      'has remains of an older one at its end': [`${stored}0Z"}]}}`, totals],
+      'has one engine without a total': [
+        stored.replace('3600000', 'null'),
+        [totals[0], 0],
+      ],
+      'was edited and has commas too many': [
+        JSON.stringify(JSON.parse(stored), null, 2).replace(/"\n/g, '",\n'),
+        totals,
+      ],
+      'is damaged right behind a total': [
+        stored.replace('4454280.5,', '4454280.5,\0'),
+        totals,
+      ],
+      'has a comma in a total': [
+        stored.replace('4454280.5', '44,54280.5'),
+        [0, totals[1]],
+      ],
+      'has a space in a total': [
+        stored.replace('4454280.5', '44 54280.5'),
+        [0, totals[1]],
+      ],
+      'is empty': ['', []],
+    };
+    Object.entries(damaged).forEach(([name, [content, expected]]) => {
+      it(`reads the totals that are left if the file ${name}`, async function () {
+        await startWith(content);
+        assert.deepEqual(await hours(), expected);
+        assert.deepEqual(await kept('corrupt'), [content]);
+        const { damagedFile } = await shown();
+        assert.match(damagedFile, /^engines\.json\.corrupt-\d+$/);
+        // Also after a restart, until somebody moves the old file.
+        await plugin.stop();
+        await start(defaultOptions);
+        assert.deepEqual(await hours(), expected);
+        assert.equal((await shown()).damagedFile, damagedFile);
+        await fs.rm(path.join(tmpDir, damagedFile));
+        await showsDamaged(null);
+      });
+    });
+
+    it('never reads a wrong total, wherever its own file was cut off', async function () {
+      this.timeout(20000);
+      await startWith(stored);
+      await rename((await shown()).engines[0], 'Volvo "D2" {left}, \\');
+      await plugin.stop();
+      const file = path.join(tmpDir, 'engines.json');
+      const content = await fs.readFile(file, 'utf-8');
+      assert.match(content, /Volvo/);
+      const endOf = (text) => content.indexOf(text) + text.length;
+      for (let cut = 0; cut < content.length; cut += 3) {
+        /* eslint-disable no-await-in-loop */
+        await fs.writeFile(file, content.slice(0, cut));
+        plugin.start(defaultOptions);
+        const expected = totals
+          .filter((_, i) => endOf(`"${entries[i].path}"`) <= cut)
+          .map((total) => (endOf(`"runTime":${total},`) <= cut ? total : 0));
+        assert.deepEqual(await hours(), expected, `cut off at ${cut}`);
+        await plugin.stop();
+        /* eslint-enable no-await-in-loop */
+      }
+    });
+
+    it('moves hours from a damaged file to a new setting too', async function () {
+      const file = path.join(tmpDir, 'engines.json');
+      await fs.writeFile(file, stored.slice(0, -20));
+      await start({ ...defaultOptions, monitorPath: 'propulsion.*.state' });
+      assert.deepEqual(
+        (await shown()).engines.map((e) => [e.path, e.runTime]),
+        [
+          ['propulsion.port.state', totals[0]],
+          ['propulsion.stbd.state', totals[1]],
+        ],
+      );
+    });
+
+    it('keeps the warning if the folder cannot be read', async function () {
+      const { stub, original } = stubFile('readdir');
+      stub.callsFake(original);
+      await startWith(stored.slice(0, -20));
+      const { damagedFile } = await shown();
+      assert.match(damagedFile, /corrupt/);
+      await Promise.all(stub.returnValues); // the folder is read after the answer
+      stub.rejects(new Error('too many open files'));
+      await shown();
+      await Promise.allSettled(stub.returnValues);
+      assert.equal((await shown()).damagedFile, damagedFile);
+    });
+
+    it('names a damaged file as soon as it could be kept', async function () {
+      const { stub, works } = stubFile('copyFile');
+      stub.rejects(new Error('disk full'));
+      const content = stored.slice(0, -20);
+      await startWith(content);
+      const { savingBlocked, damagedFile, engines } = await shown();
+      assert.deepEqual([savingBlocked, damagedFile], [true, null]);
+      works();
+      await rename(engines[0], 'Port');
+      assert.equal((await shown()).savingBlocked, false);
+      assert.deepEqual(await kept('corrupt'), [content]);
+      const names = await fs.readdir(tmpDir);
+      await showsDamaged(names.find((name) => name.includes('corrupt')));
     });
   });
 

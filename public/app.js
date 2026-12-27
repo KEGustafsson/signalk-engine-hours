@@ -390,7 +390,17 @@ async function refresh() {
     applyDisplay();
     render(data.engines);
     setLink('live', 'Live');
-    if (data.engines.length) {
+    if (data.savingBlocked) {
+      showNotice(
+        'Your engine hours aren’t being saved',
+        'The disk may be full, or the plugin can’t read or write its files. The hours stored so far stay as they are, but hours counted now are lost if the server restarts. The files are in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Saving starts by itself once this is solved.',
+      );
+    } else if (data.damagedFile) {
+      showNotice(
+        'Check your engine hours',
+        `The file with your hours was damaged. Only totals can be read from it, and some may be missing or 0. You can correct them with Edit engine. Names, trip hours and reminders have to be entered again. The old file is kept as ${data.damagedFile} in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Once your hours are right, move it somewhere else to hide this message.`,
+      );
+    } else if (data.engines.length) {
       $('notice').hidden = true;
     } else {
       showNotice(
