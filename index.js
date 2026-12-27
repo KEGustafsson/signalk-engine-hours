@@ -258,39 +258,67 @@ module.exports = function createPlugin(app) {
     }
   }
 
-  // Reads the object that starts at `start`, as far as it is complete.
+  // Reads the object that starts at `start`, as far as it is in order. `whole` tells
+  // whether all of it is.
   function readObject(content, start) {
-    let depth = 0;
+    const open = []; // what would close the brackets that are open, innermost first
+    const parts = []; // every place where a value ends and another one follows
     let inText = false;
-    let lastComma = start;
-    for (let i = start; i < content.length; i += 1) {
+    let i = start;
+    for (; i < content.length && (i === start || open.length); i += 1) {
       const char = content[i];
       if (char === '\\') i += 1;
       else if (char === '"') inText = !inText;
-      else if (!inText && '{['.includes(char)) depth += 1;
-      else if (!inText && '}]'.includes(char)) {
-        depth -= 1;
-        if (depth === 0) return parseJson(content.slice(start, i + 1));
-      } else if (!inText && char === ',' && depth === 1) lastComma = i;
+      else if (!inText && char === '{') open.unshift('}');
+      else if (!inText && char === '[') open.unshift(']');
+      else if (!inText && '}]'.includes(char)) open.shift();
+      else if (
+        !inText &&
+        char === ',' &&
+        /^\s*(?:["{[]|$)/.test(content.slice(i + 1, i + 9))
+      ) {
+        parts.push({ end: i, closing: open.join('') });
+      }
     }
-    // Cut off in this object. A number at the very end may be cut off as well.
-    const rest = content.slice(start);
-    return (
-      (!/[\d.eE+-]\s*$/.test(rest) && parseJson(`${rest}}`)) ||
-      parseJson(`${content.slice(start, lastComma)}}`)
-    );
+    // A number at the very end of the file may be cut off.
+    const all = content.slice(start, i);
+    const value = !/[\d.eE+-]\s*$/.test(all) && parseJson(all + open.join(''));
+    if (value) return { value, whole: !open.length };
+    // If it can be read up to one place, it can be read up to all those before.
+    const upTo = ({ end, closing }) =>
+      parseJson(content.slice(start, end) + closing);
+    let readable = 0;
+    let unreadable = parts.length + 1;
+    while (unreadable - readable > 1) {
+      const middle = Math.floor((readable + unreadable) / 2);
+      if (upTo(parts[middle - 1])) readable = middle;
+      else unreadable = middle;
+    }
+    return { value: readable ? upTo(parts[readable - 1]) : null, whole: false };
   }
 
-  // Finds the engines in a file that isn't valid JSON any more, for example cut
+  // Reads what is left in a file that isn't valid JSON any more, for example cut
   // off by a power failure, or edited by hand and left with a comma too many.
   function salvage(content) {
     const text = content.replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g, (part) =>
       part === ',' ? '' : part,
     );
     // Only where a key follows: a brace in a name isn't the start of an object.
-    return Array.from(text.matchAll(/{(?=\s*"[^"\\]*"\s*:)/g), ({ index }) =>
-      readObject(text, index),
-    ).filter((item) => item && typeof item.path === 'string');
+    const objects = Array.from(
+      text.matchAll(/{(?=\s*"(?:[^"\\]|\\.)*"\s*:)/g),
+      ({ index }) => readObject(text, index),
+    );
+    // Everything is there, and remains of an older file follow. Those could bring
+    // back an engine that was removed.
+    const [file] = objects;
+    const list = file && file.whole && file.value && file.value.engines;
+    if (list && Array.isArray(list.paths)) return list;
+    // Otherwise each engine on its own.
+    return {
+      paths: objects
+        .map(({ value }) => value)
+        .filter((item) => item && typeof item.path === 'string'),
+    };
   }
 
   function parseFile(content) {
@@ -301,7 +329,7 @@ module.exports = function createPlugin(app) {
     } catch (parseError) {
       app.debug(`Error parsing engines.json: ${parseError.message}`);
     }
-    return { paths: salvage(content), damaged: true };
+    return { ...salvage(content), damaged: true };
   }
 
   // Reads the stored engines. Also returns whether the file is to be saved again

@@ -3199,12 +3199,15 @@ describe('signalk-engine-hours plugin', function () {
     it('saves nothing before the stored hours are read', async function () {
       const { stub, original } = stubFile('readFile');
       let finish;
-      stub.callsFake(async (...args) => {
-        const content = await original(...args);
-        await new Promise((resolve) => {
-          finish = resolve;
+      const reading = new Promise((started) => {
+        stub.callsFake(async (...args) => {
+          const content = await original(...args);
+          await new Promise((resolve) => {
+            finish = resolve;
+            started();
+          });
+          return content;
         });
-        return content;
       });
       const file = path.join(tmpDir, 'engines.json');
       await fs.writeFile(file, stored);
@@ -3216,6 +3219,7 @@ describe('signalk-engine-hours plugin', function () {
       deltaCallback(makeDelta(PORT, 0, ts(0)));
       clock.tick(60000);
       clock.restore();
+      await reading;
       await new Promise((r) => setTimeout(r, 50));
       assert.equal(await original(file, 'utf-8'), stored);
       finish();
@@ -3335,6 +3339,15 @@ describe('signalk-engine-hours plugin', function () {
         stored.replace(/([\d"])}/g, '$1 , }').replace(/}]/, '},\n]'),
         totals,
       ],
+      'has a removed engine in its remains': [
+        `${stored}${stored.slice(20).replace(/port/g, 'old')}`,
+        totals,
+      ],
+      'was cut off and has an escaped key': [
+        stored.replace('"path"', '"\\u0070ath"').slice(0, -1),
+        totals,
+      ],
+      'is damaged behind a total': [stored.replace('7200,', '72\0\0"'), totals],
       'is damaged in the middle': [
         stored.replace('4454280.5,', '44\0\0"'),
         [0, 3600000],
@@ -3369,17 +3382,60 @@ describe('signalk-engine-hours plugin', function () {
       });
     });
 
-    it('keeps names and reminders of a file that was cut off', async function () {
-      const name = 'Volvo "D2" {left}';
-      const oil = { id: 'oil', name: 'Oil', everyHours: 100 };
-      const services = [{ ...oil, doneRunTime: 4e6, doneOn: '2026-05-10' }];
-      const paths = [{ ...entries[0], name, services }, entries[1]];
-      const content = JSON.stringify({ engines: { paths } });
-      await startWith(content.slice(0, -3));
-      const [port] = (await shown()).engines;
-      assert.equal(port.name, name);
-      assert.equal(port.services[0].name, 'Oil');
-      assert.deepEqual(await hours(), totals);
+    // Every third place, because all of them take long on a slow disk.
+    it('never reads a wrong total, wherever a file was cut off', async function () {
+      this.timeout(20000);
+      const reminder = (id) => ({
+        id,
+        name: `${id} "x", {y} [z] \\`,
+        everyHours: 100,
+        doneRunTime: 4e6,
+        doneOn: '2026-05-10',
+      });
+      const services = ['oil', 'belt', 'filter'].map(reminder);
+      const lastTrip = {
+        id: 't',
+        runTime: 99,
+        endedAt: '2026-10-04T09:15:00Z',
+      };
+      const name = 'Volvo "D2" {left},';
+      const paths = entries.map((e) => ({ ...e, name, lastTrip, services }));
+      const { monitorPath } = defaultOptions;
+      const content = JSON.stringify({
+        engines: { paths, monitorPath, version },
+      });
+      const file = path.join(tmpDir, 'engines.json');
+      const ends = paths.map(
+        (e) => content.indexOf(JSON.stringify(e)) + JSON.stringify(e).length,
+      );
+      for (let cut = 0; cut < content.length; cut += 3) {
+        /* eslint-disable no-await-in-loop */
+        await fs.writeFile(file, content.slice(0, cut));
+        plugin.start(defaultOptions);
+        const { engines, damagedFile } = await shown();
+        assert.ok(damagedFile, `not told at ${cut}`);
+        engines.forEach((engine, i) => {
+          const whole = cut >= ends[i];
+          const expected = whole ? [totals[i]] : [0, totals[i]];
+          assert.ok(
+            expected.includes(engine.runTime),
+            `${engine.runTime} at ${cut}`,
+          );
+          if (whole) assert.equal(engine.services.length, 3, `at ${cut}`);
+          // Reminders before the cut are kept.
+          const complete = services.filter((service) => {
+            const text = JSON.stringify(service);
+            const from = content.indexOf(engine.path);
+            return content.indexOf(text, from) + text.length <= cut;
+          });
+          assert.ok(engine.services.length >= complete.length, `at ${cut}`);
+        });
+        assert.ok(engines.length >= ends.filter((end) => end <= cut).length);
+        await plugin.stop();
+        await fs.rm(tmpDir, { recursive: true });
+        await fs.mkdir(tmpDir);
+        /* eslint-enable no-await-in-loop */
+      }
     });
 
     const oil = { id: 'oil', name: 'Oil', everyHours: 100, doneRunTime: 0 };
