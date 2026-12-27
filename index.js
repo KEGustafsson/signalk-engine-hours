@@ -396,8 +396,10 @@ module.exports = function createPlugin(app) {
     else if (data.version !== version) keepAs = 'backup';
     // Only after switching: an engine that was removed must stay removed. Files
     // from before 1.8 don't say what was monitored, so nothing is known to have
-    // changed. The path is added to the file right after loading.
-    const { monitorPath: last = monitored } = data;
+    // changed. If it isn't known because the file is damaged, an engine too many
+    // is better than hours that are left behind. The path is added to the file
+    // right after loading.
+    const { monitorPath: last = damaged ? null : monitored } = data;
     const outdated = data.monitorPath !== monitored || keepAs !== null;
     if (last === monitored) return { stored, outdated, keepAs };
     // The user has switched between revolutions and state. Carry the engine's

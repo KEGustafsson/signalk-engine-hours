@@ -3426,20 +3426,50 @@ describe('signalk-engine-hours plugin', function () {
       });
     });
 
-    it('moves hours from a damaged file to a new setting too', async function () {
-      await startWith(stored);
+    // What the plugin saves for this content, cut off in the last engine.
+    async function savedAndCut(content) {
+      await startWith(content);
       await plugin.stop();
       const file = path.join(tmpDir, 'engines.json');
-      const content = await fs.readFile(file, 'utf-8');
-      await fs.writeFile(file, content.slice(0, -20));
-      await start({ ...defaultOptions, monitorPath: 'propulsion.*.state' });
-      const { engines } = await shown();
+      const saved = await fs.readFile(file, 'utf-8');
+      return saved.slice(0, saved.lastIndexOf('"running"'));
+    }
+
+    const { monitorPath: before } = defaultOptions;
+    const switched = {
+      'is cut off': () => savedAndCut(stored),
+      'names the old one behind the damage': () =>
+        JSON.stringify({
+          engines: { paths: entries, monitorPath: before },
+        }).replace('7200', '72\0'),
+    };
+    Object.entries(switched).forEach(([name, damage]) => {
+      it(`moves hours to a new setting if the file ${name}`, async function () {
+        const content = await damage();
+        await fs.writeFile(path.join(tmpDir, 'engines.json'), content);
+        await start({ ...defaultOptions, monitorPath: 'propulsion.*.state' });
+        const { engines, damagedFile } = await shown();
+        assert.ok(damagedFile);
+        assert.deepEqual(
+          engines.map((e) => [e.path, e.runTime]),
+          [
+            ['propulsion.port.state', totals[0]],
+            ['propulsion.stbd.state', totals[1]],
+          ],
+        );
+      });
+    });
+
+    it('moves nothing if a damaged file has the same setting', async function () {
+      const other = { ...entries[0], path: 'propulsion.gen.state' };
+      const paths = [...entries, other];
+      const content = JSON.stringify({ engines: { paths } });
+      await startWith(await savedAndCut(content));
+      const { engines, damagedFile } = await shown();
+      assert.ok(damagedFile);
       assert.deepEqual(
-        engines.map((e) => [e.path, e.runTime]),
-        [
-          ['propulsion.port.state', totals[0]],
-          ['propulsion.stbd.state', totals[1]],
-        ],
+        engines.map((e) => e.path),
+        paths.map((e) => e.path),
       );
     });
 
