@@ -258,8 +258,9 @@ module.exports = function createPlugin(app) {
     }
   }
 
-  // Reads the object that starts at `start`, as far as it is in order. `whole` tells
-  // whether all of it is.
+  // Reads the object that starts at `start`, up to the first damage. What comes
+  // after that isn't used, because it may belong to the next engine already.
+  // `whole` tells whether nothing is damaged.
   function readObject(content, start) {
     const open = []; // what would close the brackets that are open, innermost first
     const parts = []; // every place where a value ends
