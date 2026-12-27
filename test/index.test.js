@@ -3177,7 +3177,7 @@ describe('signalk-engine-hours plugin', function () {
       // eslint-disable-next-line global-require
       plugin = require('../index')(app);
       plugin.registerWithRouter(fakeRouter(routes));
-      return { stub, works: () => stub.callsFake(original) };
+      return { stub, original, works: () => stub.callsFake(original) };
     }
 
     afterEach(function () {
@@ -3194,6 +3194,100 @@ describe('signalk-engine-hours plugin', function () {
       await assert.rejects(plugin.stop(), /disk full/);
       const file = path.join(tmpDir, 'engines.json');
       assert.equal(await fs.readFile(file, 'utf-8'), stored);
+    });
+
+    it('saves nothing before the stored hours are read', async function () {
+      const { stub, original } = stubFile('readFile');
+      let finish;
+      stub.callsFake(async (...args) => {
+        const content = await original(...args);
+        await new Promise((resolve) => {
+          finish = resolve;
+        });
+        return content;
+      });
+      const file = path.join(tmpDir, 'engines.json');
+      await fs.writeFile(file, stored);
+      const clock = sinon.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      });
+      plugin.start(defaultOptions);
+      // An engine that is off reports as well. Its save would be due in 5 s.
+      deltaCallback(makeDelta(PORT, 0, ts(0)));
+      clock.tick(60000);
+      clock.restore();
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(await original(file, 'utf-8'), stored);
+      finish();
+      assert.deepEqual(await hours(), totals);
+      await plugin.stop();
+      const { engines } = JSON.parse(await original(file, 'utf-8'));
+      assert.deepEqual(
+        engines.paths.map((e) => e.runTime),
+        totals,
+      );
+    });
+
+    it('names a copy only when it is complete', async function () {
+      const { stub, original } = stubFile('copyFile');
+      const names = [];
+      stub.callsFake(async (from, to) => {
+        await original(from, to);
+        names.push(path.basename(to), ...(await fs.readdir(tmpDir)));
+      });
+      await startWith(stored);
+      assert.deepEqual(names, [
+        'engines.json.tmp',
+        'engines.json',
+        'engines.json.tmp',
+      ]);
+      assert.deepEqual(await kept('backup'), [stored]);
+    });
+
+    it('tells when saving fails, and when it works again', async function () {
+      const { stub, original, works } = stubFile('writeFile');
+      await original(path.join(tmpDir, 'engines.json'), stored);
+      stub.rejects(new Error('disk full'));
+      await start(defaultOptions);
+      // The copy was made, but there was no room left for the new file.
+      assert.deepEqual(await kept('backup'), [stored]);
+      const { savingBlocked, engines } = await shown();
+      assert.equal(savingBlocked, true);
+      works();
+      const { revision } = engines[0];
+      await new Promise((json) => {
+        routes['PATCH /engines/:path'](
+          { params: { path: PORT }, query: { revision }, body: { name: 'P' } },
+          { json, status: () => ({ json }) },
+        );
+      });
+      assert.equal((await shown()).savingBlocked, false);
+    });
+
+    it('is not held up by braces in names', async function () {
+      const name = '{'.repeat(40);
+      const oil = {
+        name,
+        everyHours: 100,
+        doneRunTime: 0,
+        doneOn: '2026-05-10',
+      };
+      const services = Array.from({ length: 20 }, (_, i) => ({
+        ...oil,
+        id: `oil-${i}`,
+      }));
+      const paths = Array.from({ length: 32 }, (_, i) => ({
+        ...entries[0],
+        path: `propulsion.e${i}.revolutions`,
+        services,
+      }));
+      const content = JSON.stringify({ engines: { paths } });
+      const before = Date.now();
+      await startWith(content.slice(0, -3));
+      assert.ok(Date.now() - before < 2000);
+      const { engines } = await shown();
+      assert.equal(engines.length, 32);
+      assert.equal(engines[31].services.length, 20);
     });
 
     it('looks again for a damaged file if that failed', async function () {
@@ -3237,6 +3331,10 @@ describe('signalk-engine-hours plugin', function () {
       ],
       'was cut off in a total in text': [pair('1e-1', '"7200,'), [0.1, 0]],
       'was cut off in a total and is short': [pair(3600, '7200'), [3600, 0]],
+      'was edited and has commas too many': [
+        stored.replace(/([\d"])}/g, '$1 , }').replace(/}]/, '},\n]'),
+        totals,
+      ],
       'has a trip that cannot be read': [
         JSON.stringify({
           engines: {
@@ -3280,15 +3378,22 @@ describe('signalk-engine-hours plugin', function () {
       assert.deepEqual(await hours(), totals);
     });
 
-    it('keeps the file if a reminder in it cannot be read', async function () {
-      const paths = [{ ...entries[0], services: [{ id: 'oil' }] }];
-      const { monitorPath } = defaultOptions;
-      const content = JSON.stringify({
-        engines: { paths, monitorPath, version },
+    const oil = { id: 'oil', name: 'Oil', everyHours: 100, doneRunTime: 0 };
+    const unreadable = {
+      'is incomplete': [{ id: 'oil' }],
+      'is not in a list': { ...oil, doneOn: '2026-05-10' },
+    };
+    Object.entries(unreadable).forEach(([name, services]) => {
+      it(`keeps the file if a reminder in it ${name}`, async function () {
+        const paths = [{ ...entries[0], services }];
+        const { monitorPath } = defaultOptions;
+        const content = JSON.stringify({
+          engines: { paths, monitorPath, version },
+        });
+        await startWith(content);
+        assert.deepEqual(await kept('corrupt'), [content]);
+        assert.match((await shown()).damagedFile, /corrupt/);
       });
-      await startWith(content);
-      assert.deepEqual(await kept('corrupt'), [content]);
-      assert.match((await shown()).damagedFile, /corrupt/);
     });
 
     it('names the kept file as soon as it could be kept', async function () {

@@ -393,7 +393,7 @@ async function refresh() {
     if (data.savingBlocked) {
       showNotice(
         'Your engine hours aren’t being saved',
-        'The plugin first has to keep a copy of the old file with your hours, and that doesn’t work. The disk may be full, or the file can’t be read. The old file stays as it is, but hours counted now are lost if the server restarts. Look at engines.json in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Saving starts by itself once this is solved.',
+        'The disk may be full, or the plugin can’t read or write its files. The hours stored so far stay as they are, but hours counted now are lost if the server restarts. The files are in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Saving starts by itself once this is solved.',
       );
     } else if (data.damagedFile) {
       showNotice(

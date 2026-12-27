@@ -62,8 +62,9 @@ module.exports = function createPlugin(app) {
   let lastChange = Promise.resolve(); // settles when the latest change is saved
   let writeDirty = false;
   // How to keep engines.json as it is before the first save replaces it:
-  // { suffix, keep }, or null if this version wrote it.
+  // { suffix, copy }, or null if this version wrote it.
   let original = null;
+  let saveFailed = false; // the last one, so the page can tell
   // Name of a kept file whose hours couldn't all be read, for the page to tell.
   // Undefined if it isn't known whether there is one.
   let damagedFile = null;
@@ -110,10 +111,16 @@ module.exports = function createPlugin(app) {
   // If that fails the save after it fails too, and the file stays as it is.
   async function keepOriginal() {
     if (!original) return;
-    const { suffix, keep } = original;
+    const { suffix, copy } = original;
     const name = `engines.json.${suffix}-${Date.now()}`;
+    let source = enginesFile;
     try {
-      await keep(enginesFile, join(dirname(enginesFile), name));
+      if (copy) {
+        // It gets its name when it is complete.
+        source = `${enginesFile}.tmp`;
+        await copyFile(enginesFile, source);
+      }
+      await rename(source, join(dirname(enginesFile), name));
       if (suffix === DAMAGED) damagedFile = name;
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
@@ -138,10 +145,16 @@ module.exports = function createPlugin(app) {
   }
 
   async function save(data) {
-    await keepOriginal();
-    const tmpFile = `${enginesFile}.tmp`;
-    await writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8');
-    await rename(tmpFile, enginesFile);
+    try {
+      await keepOriginal();
+      const tmpFile = `${enginesFile}.tmp`;
+      await writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8');
+      await rename(tmpFile, enginesFile);
+      saveFailed = false;
+    } catch (err) {
+      saveFailed = true;
+      throw err;
+    }
   }
 
   // Saves run one at a time, in order. Each stores the hours as they are when it
@@ -269,10 +282,13 @@ module.exports = function createPlugin(app) {
   }
 
   // Finds the engines in a file that isn't valid JSON any more, for example cut
-  // off by a power failure.
+  // off by a power failure, or edited by hand and left with a comma too many.
   function salvage(content) {
-    return Array.from(content.matchAll(/{/g), ({ index }) =>
-      readObject(content, index),
+    const text = content.replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g, (part) =>
+      part === ',' ? '' : part,
+    );
+    return Array.from(text.matchAll(/{(?=\s*")/g), ({ index }) =>
+      readObject(text, index),
     ).filter((item) => item && typeof item.path === 'string');
   }
 
@@ -313,7 +329,8 @@ module.exports = function createPlugin(app) {
         // The oldest versions had no trip.
         const trip = p.runTimeTrip === undefined ? 0 : toNumber(p.runTimeTrip);
         const services = loadServices(p.services);
-        const lost = services.length < (p.services || []).length;
+        // Also if it isn't a list at all.
+        const lost = p.services && services.length !== p.services.length;
         if (lost || !isDuration(runTime) || !isDuration(trip)) damaged = true;
         return {
           path: p.path,
@@ -791,7 +808,7 @@ module.exports = function createPlugin(app) {
       })
       .then((content) => {
         const file = parseStored(content, list.monitorPath);
-        if (file.keepAs) original = { suffix: file.keepAs, keep: copyFile };
+        if (file.keepAs) original = { suffix: file.keepAs, copy: true };
         mergeStored(list, file.stored);
         outdated = file.outdated;
       })
@@ -800,7 +817,7 @@ module.exports = function createPlugin(app) {
           app.debug('No engines file found, starting fresh');
         } else {
           app.debug(`Error reading engines file: ${error.message}`);
-          original = { suffix: DAMAGED, keep: rename };
+          original = { suffix: DAMAGED, copy: false };
         }
       })
       .then(() => {
@@ -1069,8 +1086,8 @@ module.exports = function createPlugin(app) {
         mode: mode === 'day' || mode === 'night' ? mode : null,
         today: dayOf(new Date()),
         damagedFile: damagedFile || null,
-        // The old file couldn't be kept, so nothing is saved over it.
-        savingBlocked: original !== null,
+        // Also while the old file couldn't be kept: nothing is saved over it.
+        savingBlocked: saveFailed || original !== null,
         engines: engines.paths.map(describeEngine),
       });
       // For the next time: is it still there?

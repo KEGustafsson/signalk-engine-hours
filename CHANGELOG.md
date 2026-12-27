@@ -15,11 +15,14 @@
   was opened
 - fix: switching between revolutions and state keeps the logged hours
 - fix: an engine whose data goes silent is shown as stopped
+- fix: nothing is saved before the stored hours have been read. If reading took
+  more than 5 seconds after a start, older versions saved 0 over them, which
+  showed at the next restart
 - fix: stored hours are never overwritten without keeping them. After every
   update, the file is first copied to `engines.json.backup-<time>`
 - fix: a damaged `engines.json` no longer sets every engine to 0. Totals that can
   still be read are used, the file is kept as `engines.json.corrupt-<time>`, and
-  the page says so
+  the page says so. It also says so when hours can't be saved
 - fix: of two entries for the same engine, the one with the most hours stays
 
 ## 1.7.0

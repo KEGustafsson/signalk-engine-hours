@@ -74,7 +74,7 @@ Stored hours are never overwritten without keeping them. All files are in `plugi
 - `engines.json.backup-<time>` is the file as it was before an update. To go back to it, stop the server, rename the current `engines.json`, and give the backup that name. Don't delete the renamed file: only that one has what was counted since the update.
 - `engines.json.corrupt-<time>` is a file that couldn't be read completely, for example after a power failure. The plugin uses every total that is still complete, and the page asks you to check them. Open the file in a text editor to see what else is in it, and correct the totals with **Edit engine**. `runTime` is in seconds.
 
-If such a copy can't be made, nothing is saved, and the page says so.
+If such a copy can't be made, nothing is saved. The page says so whenever hours can't be saved.
 
 When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
 
