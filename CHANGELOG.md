@@ -1,13 +1,5 @@
 # Changelog
 
-## 1.8.1
-
-- fix: the file with the hours is kept as `engines.json.backup-<time>` before the
-  first save after an update. 1.8.0 replaced it right away
-- fix: totals that can still be read in a damaged file are used. They were set to 0
-- fix: the page says so when stored hours couldn't be read, and names the kept file
-- fix: of two entries for the same engine, the one with the most hours stays
-
 ## 1.8.0
 
 - feat: new web app. A live dashboard with an hour meter per engine, one-tap
@@ -23,7 +15,12 @@
   was opened
 - fix: switching between revolutions and state keeps the logged hours
 - fix: an engine whose data goes silent is shown as stopped
-- fix: an unreadable `engines.json` is kept as `engines.json.corrupt-<time>`
+- fix: stored hours are never overwritten without keeping them. After every
+  update, the file is first copied to `engines.json.backup-<time>`
+- fix: a damaged `engines.json` no longer sets every engine to 0. Totals that can
+  still be read are used, the file is kept as `engines.json.corrupt-<time>`, and
+  the page says so
+- fix: of two entries for the same engine, the one with the most hours stays
 
 ## 1.7.0
 
