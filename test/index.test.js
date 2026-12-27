@@ -3318,6 +3318,10 @@ describe('signalk-engine-hours plugin', function () {
         stored.replace('4454280.5', '44,54280.5'),
         [0, totals[1]],
       ],
+      'has a space in a total': [
+        stored.replace('4454280.5', '44 54280.5'),
+        [0, totals[1]],
+      ],
       'is empty': ['', []],
     };
     Object.entries(damaged).forEach(([name, [content, expected]]) => {
@@ -3370,6 +3374,18 @@ describe('signalk-engine-hours plugin', function () {
           ['propulsion.stbd.state', totals[1]],
         ],
       );
+    });
+
+    it('keeps the warning if the folder cannot be read', async function () {
+      const { stub, original } = stubFile('readdir');
+      stub.callsFake(original);
+      await startWith(stored.slice(0, -20));
+      const { damagedFile } = await shown();
+      assert.match(damagedFile, /corrupt/);
+      stub.rejects(new Error('too many open files'));
+      await shown();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal((await shown()).damagedFile, damagedFile);
     });
 
     it('names a damaged file as soon as it could be kept', async function () {

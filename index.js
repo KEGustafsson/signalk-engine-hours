@@ -128,9 +128,15 @@ module.exports = function createPlugin(app) {
 
   // Looks for damaged files that were kept. They count until somebody moves them.
   async function findDamaged() {
-    const names = await readdir(dirname(enginesFile)).catch(() => []);
-    const damaged = names.filter((n) => n.startsWith('engines.json.corrupt-'));
-    damagedFile = damaged.sort().pop() || null;
+    try {
+      const names = await readdir(dirname(enginesFile));
+      const damaged = names.filter((n) =>
+        n.startsWith('engines.json.corrupt-'),
+      );
+      damagedFile = damaged.sort().pop() || null;
+    } catch (err) {
+      app.debug(`Error reading the data folder: ${err.message}`);
+    }
   }
 
   async function save(data) {
@@ -253,7 +259,9 @@ module.exports = function createPlugin(app) {
     } catch (parseError) {
       app.debug(`Error parsing engines.json: ${parseError.message}`);
     }
-    const found = content.replace(/\s/g, '').matchAll(STORED_ENGINES);
+    const found = content
+      .replace(/([:,])\s+/g, '$1') // an editor may have put them there
+      .matchAll(STORED_ENGINES);
     const paths = Array.from(found, ([, path, runTime]) => ({
       path,
       runTime: Number(runTime),
