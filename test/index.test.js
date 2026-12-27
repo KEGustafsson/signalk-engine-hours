@@ -4,6 +4,7 @@ const fs = require('fs/promises');
 const path = require('path');
 const os = require('os');
 const { dayOf } = require('../lib/dates');
+const { version } = require('../package.json');
 const createPlugin = require('../index');
 
 describe('signalk-engine-hours plugin', function () {
@@ -3205,6 +3206,27 @@ describe('signalk-engine-hours plugin', function () {
         totals,
       ],
     };
+    const pair = (first, second) =>
+      `{"engines":{"paths":[{"runTime":${first},"path":"${PORT}"},{"path":"propulsion.stbd.revolutions","runTime":${second}`;
+    Object.assign(damaged, {
+      'was cut off and names a path last': [pair(3600, '7200,'), [3600, 7200]],
+      'was cut off after a total in text': [
+        pair('"4E6"', '"7200"'),
+        [4e6, 7200],
+      ],
+      'was cut off in a total in text': [pair('1e-1', '"7200,'), [0.1, 0]],
+      'was cut off in a total and is short': [pair(3600, '7200'), [3600, 0]],
+      'has a trip that cannot be read': [
+        JSON.stringify({
+          engines: {
+            version,
+            monitorPath: defaultOptions.monitorPath,
+            paths: [entries[0], { ...entries[1], runTimeTrip: null }],
+          },
+        }),
+        totals,
+      ],
+    });
     Object.entries(damaged).forEach(([name, [content, expected]]) => {
       it(`reads what it can and tells if the file ${name}`, async function () {
         await startWith(content);
@@ -3222,6 +3244,62 @@ describe('signalk-engine-hours plugin', function () {
         await new Promise((r) => setTimeout(r, 20));
         assert.equal((await shown()).damagedFile, null);
       });
+    });
+
+    it('keeps names and reminders of a file that was cut off', async function () {
+      const name = 'Volvo "D2" {left}';
+      const oil = { id: 'oil', name: 'Oil', everyHours: 100 };
+      const services = [{ ...oil, doneRunTime: 4e6, doneOn: '2026-05-10' }];
+      const paths = [{ ...entries[0], name, services }, entries[1]];
+      const content = JSON.stringify({ engines: { paths } });
+      await startWith(content.slice(0, -3));
+      const [port] = (await shown()).engines;
+      assert.equal(port.name, name);
+      assert.equal(port.services[0].name, 'Oil');
+      assert.deepEqual(await hours(), totals);
+    });
+
+    it('keeps the file if a reminder in it cannot be read', async function () {
+      const paths = [{ ...entries[0], services: [{ id: 'oil' }] }];
+      const { monitorPath } = defaultOptions;
+      const content = JSON.stringify({
+        engines: { paths, monitorPath, version },
+      });
+      await startWith(content);
+      assert.deepEqual(await kept('corrupt'), [content]);
+      assert.match((await shown()).damagedFile, /corrupt/);
+    });
+
+    it('names the kept file as soon as it could be kept', async function () {
+      const copy = sinon.stub(fs, 'copyFile').rejects(new Error('disk full'));
+      delete require.cache[require.resolve('../index')];
+      // eslint-disable-next-line global-require
+      plugin = require('../index')(app);
+      plugin.registerWithRouter(fakeRouter(routes));
+      try {
+        await startWith(stored.slice(0, -20));
+        assert.deepEqual(await hours(), totals);
+        // Not kept yet, so nothing was saved over it.
+        const { damagedFile, engines } = await shown();
+        assert.equal(damagedFile, 'engines.json');
+        copy.callsFake(copy.wrappedMethod);
+        const { revision } = engines[0];
+        await new Promise((json) => {
+          routes['PATCH /engines/:path'](
+            {
+              params: { path: PORT },
+              query: { revision },
+              body: { name: 'P' },
+            },
+            { json, status: () => ({ json }) },
+          );
+        });
+        assert.match((await shown()).damagedFile, /^engines\.json\.corrupt-/);
+      } finally {
+        copy.restore();
+        delete require.cache[require.resolve('../index')];
+      }
+      assert.deepEqual(await kept('corrupt'), [stored.slice(0, -20)]);
     });
 
     it('tells if the file is empty', async function () {

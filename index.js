@@ -110,18 +110,22 @@ module.exports = function createPlugin(app) {
   async function keepOriginal() {
     if (!original) return;
     const { suffix, keep } = original;
+    const name = `engines.json.${suffix}-${Date.now()}`;
     try {
-      await keep(enginesFile, `${enginesFile}.${suffix}-${Date.now()}`);
+      await keep(enginesFile, join(dirname(enginesFile), name));
+      if (suffix === DAMAGED) damagedFile = name;
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
     original = null;
   }
 
-  // Looks for the latest such file. It counts until somebody deletes it.
+  // Looks for the latest such file. It counts until somebody moves it away.
   async function findDamaged() {
+    const known = damagedFile;
     try {
       const names = await readdir(dirname(enginesFile));
+      if (damagedFile !== known) return; // kept a moment ago
       damagedFile =
         names
           .filter((name) => name.startsWith(`engines.json.${DAMAGED}-`))
@@ -234,21 +238,43 @@ module.exports = function createPlugin(app) {
     return service ? { removalId, service, revision, removedAt } : null;
   }
 
+  function parseJson(text) {
+    try {
+      return JSON.parse(text);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // Reads the object that starts at `start`, as far as it is complete.
+  function readObject(content, start) {
+    let depth = 0;
+    let inText = false;
+    let lastComma = start;
+    for (let i = start; i < content.length; i += 1) {
+      const char = content[i];
+      if (char === '\\') i += 1;
+      else if (char === '"') inText = !inText;
+      else if (!inText && '{['.includes(char)) depth += 1;
+      else if (!inText && '}]'.includes(char)) {
+        depth -= 1;
+        if (depth === 0) return parseJson(content.slice(start, i + 1));
+      } else if (!inText && char === ',' && depth === 1) lastComma = i;
+    }
+    // Cut off in this object. A number at the very end may be cut off as well.
+    const rest = content.slice(start);
+    return (
+      (!/[\d.eE+-]\s*$/.test(rest) && parseJson(`${rest}}`)) ||
+      parseJson(`${content.slice(start, lastComma)}}`)
+    );
+  }
+
   // Finds the engines in a file that isn't valid JSON any more, for example cut
-  // off by a power failure. A total only counts if it is complete.
+  // off by a power failure.
   function salvage(content) {
-    const entry = /"path"\s*:\s*"([^"]+)"([^]*?)(?="path"\s*:|$)/g;
-    return Array.from(content.matchAll(entry), ([, path, rest]) => {
-      const find = (key, value) =>
-        (rest.match(new RegExp(`"${key}"\\s*:\\s*"?${value}"?\\s*[,}]`)) ||
-          [])[1];
-      return {
-        path,
-        runTime: find('runTime', '([0-9.e+]+)'),
-        runTimeTrip: find('runTimeTrip', '([0-9.e+]+)'),
-        time: find('time', '([^"]+)'),
-      };
-    });
+    return Array.from(content.matchAll(/{/g), ({ index }) =>
+      readObject(content, index),
+    ).filter((item) => item && typeof item.path === 'string');
   }
 
   function parseFile(content) {
@@ -285,7 +311,11 @@ module.exports = function createPlugin(app) {
       })
       .map((p) => {
         const runTime = toNumber(p.runTime);
-        if (!isDuration(runTime)) damaged = true;
+        // The oldest versions had no trip.
+        const trip = p.runTimeTrip === undefined ? 0 : toNumber(p.runTimeTrip);
+        const services = loadServices(p.services);
+        const lost = services.length < (p.services || []).length;
+        if (lost || !isDuration(runTime) || !isDuration(trip)) damaged = true;
         return {
           path: p.path,
           name: cleanName(p.name),
@@ -296,7 +326,7 @@ module.exports = function createPlugin(app) {
           time: Number.isFinite(Date.parse(p.time))
             ? p.time
             : new Date().toISOString(),
-          services: loadServices(p.services),
+          services,
           removed: loadRemoved(p.removed),
           // Below zero after a correction to less than what was counted.
           startTotal: Number.isFinite(p.startTotal) ? p.startTotal : undefined,
