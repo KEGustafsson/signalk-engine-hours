@@ -66,7 +66,7 @@ module.exports = function createPlugin(app) {
   // How to keep engines.json as it is before the first save replaces it:
   // { suffix, copy }, or null if this version wrote it.
   let original = null;
-  let saveFailed = false; // the last one, so the page can tell
+  let saveFailed = false; // the last one: the page tells, the next start tries again
   let damagedFile = null; // name of the latest one that was kept, so the page can tell
   let started = false;
   let stopped = Promise.resolve(); // the previous run's last save
@@ -743,7 +743,6 @@ module.exports = function createPlugin(app) {
       .catch(() => {})
       .then(() => {
         original = null;
-        saveFailed = false;
         return readFile(enginesFile, 'utf-8');
       })
       .then((content) => {
@@ -779,7 +778,7 @@ module.exports = function createPlugin(app) {
         updateStatus();
       })
       // Also if stopped meanwhile: the next run may monitor the other path.
-      .then(() => (outdated ? save(list) : undefined))
+      .then(() => (outdated || saveFailed ? save(list) : undefined))
       .catch((err) => {
         app.debug(`Write error: ${err.message}`);
         if (engines === list) scheduleDebouncedWrite();

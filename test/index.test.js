@@ -3279,7 +3279,7 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal((await shown()).savingBlocked, false);
     });
 
-    it('starts without the warning if the last save failed', async function () {
+    it('tries again after a restart if the last save failed', async function () {
       const { stub, original, works } = stubFile('writeFile');
       const { monitorPath } = defaultOptions;
       const content = JSON.stringify({
@@ -3289,6 +3289,9 @@ describe('signalk-engine-hours plugin', function () {
       await start(defaultOptions);
       stub.rejects(new Error('disk full'));
       deltaCallback(makeDelta(PORT, 100, ts(0)));
+      await assert.rejects(plugin.stop(), /disk full/);
+      await start(defaultOptions);
+      assert.equal((await shown()).savingBlocked, true);
       await assert.rejects(plugin.stop(), /disk full/);
       works();
       await start(defaultOptions);
@@ -3382,9 +3385,10 @@ describe('signalk-engine-hours plugin', function () {
       await startWith(stored.slice(0, -20));
       const { damagedFile } = await shown();
       assert.match(damagedFile, /corrupt/);
+      await Promise.all(stub.returnValues); // the folder is read after the answer
       stub.rejects(new Error('too many open files'));
       await shown();
-      await new Promise((r) => setTimeout(r, 20));
+      await Promise.allSettled(stub.returnValues);
       assert.equal((await shown()).damagedFile, damagedFile);
     });
 
