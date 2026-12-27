@@ -3147,6 +3147,13 @@ describe('signalk-engine-hours plugin', function () {
         routes['GET /engines']({}, { json });
       });
     const hours = async () => (await shown()).engines.map((e) => e.runTime);
+    const change = ({ path: enginePath, revision }, body) =>
+      new Promise((json) => {
+        routes['PATCH /engines/:path'](
+          { params: { path: enginePath }, query: { revision }, body },
+          { json, status: () => ({ json }) },
+        );
+      });
     // The folder is read after the answer. So ask again, for up to 5 seconds.
     async function showsDamaged(expected, tries = 500) {
       const { damagedFile } = await shown();
@@ -3268,14 +3275,30 @@ describe('signalk-engine-hours plugin', function () {
       const { savingBlocked, engines } = await shown();
       assert.equal(savingBlocked, true);
       works();
-      const { revision } = engines[0];
-      await new Promise((json) => {
-        routes['PATCH /engines/:path'](
-          { params: { path: PORT }, query: { revision }, body: { name: 'P' } },
-          { json, status: () => ({ json }) },
-        );
-      });
+      await change(engines[0], { name: 'P' });
       assert.equal((await shown()).savingBlocked, false);
+    });
+
+    it('keeps a reminder right if only the total is lost', async function () {
+      const services = [
+        {
+          id: 'oil',
+          name: 'Oil',
+          everyHours: 100,
+          doneRunTime: 4e6,
+          doneOn: '2026-05-10',
+        },
+      ];
+      const content = JSON.stringify({
+        engines: { paths: [{ ...entries[0], services }] },
+      });
+      await startWith(content.replace('"runTime"', '"runTile"'));
+      const [lost] = (await shown()).engines;
+      assert.deepEqual([lost.runTime, lost.services[0].state], [0, 'due']);
+      // The page asks to correct the total.
+      await change(lost, { runTime: totals[0] });
+      const [{ services: oil }] = (await shown()).engines;
+      assert.equal(oil[0].remaining, 4e6 + 100 * 3600 - totals[0]);
     });
 
     it('starts without the warning if the last save failed', async function () {

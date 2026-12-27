@@ -651,7 +651,7 @@ module.exports = function createPlugin(app) {
       // The hours left stay the same, less what it has run since it took over.
       const { startTotal = to.runTime } = to;
       const move = (services) =>
-        shiftServices(services, startTotal - from.runTime);
+        shiftServices(services, from.runTime, startTotal);
       const revision = newId();
       Object.assign(to, {
         services: move(from.services),
@@ -1253,7 +1253,8 @@ module.exports = function createPlugin(app) {
         if (has('runTime')) {
           changes.services = shiftServices(
             engine.services,
-            body.runTime - engine.runTime,
+            engine.runTime,
+            body.runTime,
           );
         }
         if (has('runTime')) changes.runTime = body.runTime;
@@ -1496,7 +1497,8 @@ module.exports = function createPlugin(app) {
                 revision: newId(),
                 services: shiftServices(
                   engine.services,
-                  runTime - engine.runTime,
+                  engine.runTime,
+                  runTime,
                 ),
                 ...('name' in p ? { name: cleanName(p.name) } : {}),
               });
