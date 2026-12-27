@@ -3335,6 +3335,10 @@ describe('signalk-engine-hours plugin', function () {
         stored.replace(/([\d"])}/g, '$1 , }').replace(/}]/, '},\n]'),
         totals,
       ],
+      'is damaged in the middle': [
+        stored.replace('4454280.5,', '44\0\0"'),
+        [3600000],
+      ],
       'has a trip that cannot be read': [
         JSON.stringify({
           engines: {
