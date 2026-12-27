@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.1
+
+- fix: the file with the hours is kept as `engines.json.backup-<time>` before the
+  first save after an update. 1.8.0 replaced it right away
+- fix: totals that can still be read in a damaged file are used. They were set to 0
+- fix: the page says so when stored hours couldn't be read, and names the kept file
+- fix: of two entries for the same engine, the one with the most hours stays
+
 ## 1.8.0
 
 - feat: new web app. A live dashboard with an hour meter per engine, one-tap

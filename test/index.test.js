@@ -3122,6 +3122,122 @@ describe('signalk-engine-hours plugin', function () {
     });
   });
 
+  describe('never loses stored hours', function () {
+    const PORT = 'propulsion.port.revolutions';
+    const entries = [
+      { path: PORT, runTime: 4454280.5, runTimeTrip: 7200, running: false },
+      { path: 'propulsion.stbd.revolutions', runTime: 3600000, runTimeTrip: 0 },
+    ].map((entry) => ({ ...entry, time: '2026-10-04T09:15:00.000Z' }));
+    const stored = JSON.stringify({ engines: { paths: entries } });
+    const totals = [4454280.5, 3600000];
+    let routes;
+
+    beforeEach(function () {
+      routes = {};
+      plugin.registerWithRouter(fakeRouter(routes));
+    });
+
+    async function startWith(content) {
+      await fs.writeFile(path.join(tmpDir, 'engines.json'), content);
+      await start(defaultOptions);
+    }
+    const shown = () =>
+      new Promise((json) => {
+        routes['GET /engines']({}, { json });
+      });
+    const hours = async () => (await shown()).engines.map((e) => e.runTime);
+    // The content of the files kept next to engines.json, by their kind.
+    async function kept(kind) {
+      const names = await fs.readdir(tmpDir);
+      return Promise.all(
+        names
+          .filter((name) => name.startsWith(`engines.json.${kind}-`))
+          .map((name) => fs.readFile(path.join(tmpDir, name), 'utf-8')),
+      );
+    }
+
+    it('keeps the file of an older version as it was', async function () {
+      await startWith(stored);
+      assert.deepEqual(await hours(), totals);
+      assert.deepEqual(await kept('backup'), [stored]);
+      assert.equal((await shown()).damagedFile, null);
+      // Once per update.
+      await plugin.stop();
+      await start(defaultOptions);
+      assert.deepEqual(await hours(), totals);
+      assert.equal((await kept('backup')).length, 1);
+    });
+
+    it('replaces nothing if the old file cannot be kept', async function () {
+      const copy = sinon.stub(fs, 'copyFile').rejects(new Error('disk full'));
+      delete require.cache[require.resolve('../index')];
+      // eslint-disable-next-line global-require
+      plugin = require('../index')(app);
+      plugin.registerWithRouter(fakeRouter(routes));
+      try {
+        await startWith(stored);
+        assert.deepEqual(await hours(), totals);
+        await assert.rejects(plugin.stop(), /disk full/);
+      } finally {
+        copy.restore();
+        delete require.cache[require.resolve('../index')];
+      }
+      const file = path.join(tmpDir, 'engines.json');
+      assert.equal(await fs.readFile(file, 'utf-8'), stored);
+    });
+
+    const damaged = {
+      'was cut off': [stored.slice(0, -20), totals],
+      'was cut off in a total': [
+        stored.slice(0, stored.indexOf('00000,')),
+        [totals[0], 0],
+      ],
+      'has remains of an older one at its end': [`${stored}0Z"}]}}`, totals],
+      'has one entry without a total': [
+        stored.replace('3600000', 'null'),
+        [totals[0], 0],
+      ],
+      'has a total twice': [
+        stored.replace(
+          '[',
+          `[${JSON.stringify({ ...entries[0], runTime: 0 })},`,
+        ),
+        totals,
+      ],
+    };
+    Object.entries(damaged).forEach(([name, [content, expected]]) => {
+      it(`reads what it can and tells if the file ${name}`, async function () {
+        await startWith(content);
+        assert.deepEqual(await hours(), expected);
+        assert.deepEqual(await kept('corrupt'), [content]);
+        const { damagedFile } = await shown();
+        assert.match(damagedFile, /^engines\.json\.corrupt-\d+$/);
+        // Also after a restart, until somebody deletes the old file.
+        await plugin.stop();
+        await start(defaultOptions);
+        assert.deepEqual(await hours(), expected);
+        assert.equal((await shown()).damagedFile, damagedFile);
+        await fs.rm(path.join(tmpDir, damagedFile));
+        await shown();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal((await shown()).damagedFile, null);
+      });
+    });
+
+    it('tells if the file is empty', async function () {
+      await startWith('');
+      assert.deepEqual(await hours(), []);
+      assert.match((await shown()).damagedFile, /corrupt/);
+    });
+
+    it('reads totals that were stored as text', async function () {
+      const text = stored.replace(/("runTime\w*"):([\d.]+)/g, '$1:"$2"');
+      await startWith(text);
+      assert.deepEqual(await hours(), totals);
+      assert.equal((await shown()).damagedFile, null);
+    });
+  });
+
   it('sets an unreadable engines file aside before saving again', async function () {
     const file = path.join(tmpDir, 'engines.json');
     const kept = async () => {
@@ -3162,7 +3278,7 @@ describe('signalk-engine-hours plugin', function () {
     });
     assert.deepEqual(
       engines.map((e) => e.runTime),
-      [5],
+      [9], // the most hours, so that none are lost
     );
     assert.ok(Number.isFinite(Date.parse(engines[0].lastRun)));
   });

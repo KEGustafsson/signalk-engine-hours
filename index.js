@@ -1,5 +1,11 @@
-const { readFile, writeFile, rename } = require('fs/promises');
-const { join } = require('path');
+const {
+  copyFile,
+  readdir,
+  readFile,
+  rename,
+  writeFile,
+} = require('fs/promises');
+const { dirname, join } = require('path');
 const { version } = require('./package.json');
 const { dayOf } = require('./lib/dates');
 const {
@@ -38,6 +44,8 @@ module.exports = function createPlugin(app) {
   // missed updates without counting a long data gap / forward clock jump as
   // continuous runtime.
   const MAX_STEP_PERIODS = 3;
+  // Marks the copy of a file whose hours couldn't all be read.
+  const DAMAGED = 'corrupt';
   // If the server doesn't take a report, try again after this long.
   const RETRY_MS = 60 * 1000;
   // Default minimum report interval (hours). Values are otherwise only
@@ -53,8 +61,11 @@ module.exports = function createPlugin(app) {
   let writePromise = Promise.resolve();
   let lastChange = Promise.resolve(); // settles when the latest change is saved
   let writeDirty = false;
-  // engines.json exists but couldn't be read, so it may still hold real hours.
-  let unreadable = false;
+  // How to keep engines.json as it is before the first save replaces it:
+  // { suffix, keep }, or null if this version wrote it.
+  let original = null;
+  // Name of a kept file whose hours couldn't all be read. The page tells.
+  let damagedFile = null;
   let started = false;
   let stopped = Promise.resolve(); // the previous run's last save
   let loaded = Promise.resolve(); // settles when the stored engines are in
@@ -93,20 +104,38 @@ module.exports = function createPlugin(app) {
     reportTimers.clear();
   }
 
-  // Moves an unreadable engines.json aside, so its hours can still be recovered
-  // by hand. If that fails the save after it fails too, and the file stays.
-  async function keepUnreadable() {
-    if (!unreadable) return;
+  // Stored hours are never replaced without keeping them: a file from another
+  // version, or one whose hours couldn't all be read, stays under another name.
+  // If that fails the save after it fails too, and the file stays as it is.
+  async function keepOriginal() {
+    if (!original) return;
+    const { suffix, keep } = original;
     try {
-      await rename(enginesFile, `${enginesFile}.corrupt-${Date.now()}`);
+      await keep(enginesFile, `${enginesFile}.${suffix}-${Date.now()}`);
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
-    unreadable = false;
+    original = null;
+  }
+
+  // Looks for the latest such file. It counts until somebody deletes it.
+  async function findDamaged() {
+    try {
+      const names = await readdir(dirname(enginesFile));
+      damagedFile =
+        names
+          .filter((name) => name.startsWith(`engines.json.${DAMAGED}-`))
+          .sort()
+          .pop() || null;
+    } catch (err) {
+      app.debug(`Error reading the data folder: ${err.message}`);
+    }
+    // It couldn't be kept yet, so nothing was saved over it either.
+    if (original && original.suffix === DAMAGED) damagedFile = 'engines.json';
   }
 
   async function save(data) {
-    await keepUnreadable();
+    await keepOriginal();
     const tmpFile = `${enginesFile}.tmp`;
     await writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8');
     await rename(tmpFile, enginesFile);
@@ -169,6 +198,10 @@ module.exports = function createPlugin(app) {
     return isDuration(val) ? val : fallback;
   }
 
+  // Also reads a number that was stored as text.
+  const toNumber = (val) =>
+    typeof val === 'string' && val.trim() ? Number(val) : val;
+
   // Every trip has an id. A reset names the trip it ends, so a late or repeated
   // request can't end a newer one. Anything else that sets the trip counter
   // starts a new trip too.
@@ -179,7 +212,7 @@ module.exports = function createPlugin(app) {
   });
 
   function loadTrip(p) {
-    const trip = newTrip(sanitizeNumber(p.runTimeTrip, 0));
+    const trip = newTrip(sanitizeNumber(toNumber(p.runTimeTrip), 0));
     if (typeof p.tripId === 'string' && p.tripId) trip.tripId = p.tripId;
     const last = p.lastTrip;
     if (
@@ -201,57 +234,90 @@ module.exports = function createPlugin(app) {
     return service ? { removalId, service, revision, removedAt } : null;
   }
 
-  // Reads the stored engines, and whether the file is to be saved again to name
-  // the path. Returns null if the content makes no sense.
+  // Finds the engines in a file that isn't valid JSON any more, for example cut
+  // off by a power failure. A total only counts if it is complete.
+  function salvage(content) {
+    const entry = /"path"\s*:\s*"([^"]+)"([^]*?)(?="path"\s*:|$)/g;
+    return Array.from(content.matchAll(entry), ([, path, rest]) => {
+      const find = (key, value) =>
+        (rest.match(new RegExp(`"${key}"\\s*:\\s*"?${value}"?\\s*[,}]`)) ||
+          [])[1];
+      return {
+        path,
+        runTime: find('runTime', '([0-9.e+]+)'),
+        runTimeTrip: find('runTimeTrip', '([0-9.e+]+)'),
+        time: find('time', '([^"]+)'),
+      };
+    });
+  }
+
+  function parseFile(content) {
+    try {
+      const { engines: data } = JSON.parse(content) || {};
+      if (data && Array.isArray(data.paths)) return data;
+      app.debug('Invalid data structure in engines.json');
+    } catch (parseError) {
+      app.debug(`Error parsing engines.json: ${parseError.message}`);
+    }
+    return { paths: salvage(content), damaged: true };
+  }
+
+  // Reads the stored engines. Also returns whether the file is to be saved again
+  // to name the path and version, and under which name to keep it before that.
   // `monitored` is the path of the run that loads them: by now, another run with
   // other settings may have started.
   function parseStored(content, monitored) {
-    let data;
-    try {
-      data = JSON.parse(content);
-    } catch (parseError) {
-      app.debug(`Error parsing engines.json: ${parseError.message}`);
-      return null;
-    }
-    if (!data || !data.engines || !Array.isArray(data.engines.paths)) {
-      app.debug('Invalid data structure in engines.json');
-      return null;
-    }
-    const stored = data.engines.paths
+    const data = parseFile(content);
+    let { damaged = false } = data;
+    const stored = data.paths
+      .filter((p) => p && typeof p === 'object')
       // Drop entries whose path doesn't match the propulsion format — an
       // untrusted/corrupt path must not reach GET /hours or the UI.
       .filter((p) => {
-        const ok = p && typeof p.path === 'string' && VALID_PATH.test(p.path);
+        const ok = typeof p.path === 'string' && VALID_PATH.test(p.path);
         if (!ok) {
+          damaged = true;
           app.debug(
-            `Skipping engine with invalid path: ${JSON.stringify(p && p.path)}`,
+            `Skipping engine with invalid path: ${JSON.stringify(p.path)}`,
           );
         }
         return ok;
       })
-      // One entry per path; the first wins, as it did when looking them up.
-      .filter((p, i, all) => all.findIndex((q) => q.path === p.path) === i)
-      .map((p) => ({
-        path: p.path,
-        name: cleanName(p.name),
-        runTime: sanitizeNumber(p.runTime, 0),
-        ...loadTrip(p),
-        revision: typeof p.revision === 'string' ? p.revision : newId(),
-        running: false, // intentionally non-durable: prevents phantom time accrual across restarts
-        time: Number.isFinite(Date.parse(p.time))
-          ? p.time
-          : new Date().toISOString(),
-        services: loadServices(p.services),
-        removed: loadRemoved(p.removed),
-        // Below zero after a correction to less than what was counted.
-        startTotal: Number.isFinite(p.startTotal) ? p.startTotal : undefined,
-      }));
+      .map((p) => {
+        const runTime = toNumber(p.runTime);
+        if (!isDuration(runTime)) damaged = true;
+        return {
+          path: p.path,
+          name: cleanName(p.name),
+          runTime: sanitizeNumber(runTime, 0),
+          ...loadTrip(p),
+          revision: typeof p.revision === 'string' ? p.revision : newId(),
+          running: false, // intentionally non-durable: prevents phantom time accrual across restarts
+          time: Number.isFinite(Date.parse(p.time))
+            ? p.time
+            : new Date().toISOString(),
+          services: loadServices(p.services),
+          removed: loadRemoved(p.removed),
+          // Below zero after a correction to less than what was counted.
+          startTotal: Number.isFinite(p.startTotal) ? p.startTotal : undefined,
+        };
+      })
+      // One entry per path: the one with the most hours, so none are lost.
+      .filter((p, i, all) => {
+        const twins = all.filter((q) => q.path === p.path);
+        if (twins.length > 1) damaged = true;
+        const most = Math.max(...twins.map((q) => q.runTime));
+        return p === twins.find((q) => q.runTime === most);
+      });
+    let keepAs = null;
+    if (damaged) keepAs = DAMAGED;
+    else if (data.version !== version) keepAs = 'backup';
     // Only after switching: an engine that was removed must stay removed. Files
     // from before 1.8 don't say what was monitored, so nothing is known to have
     // changed. The path is added to the file right after loading.
-    const { monitorPath: last = monitored } = data.engines;
-    const outdated = data.engines.monitorPath !== monitored;
-    if (last === monitored) return { stored, outdated };
+    const { monitorPath: last = monitored } = data;
+    const outdated = data.monitorPath !== monitored || keepAs !== null;
+    if (last === monitored) return { stored, outdated, keepAs };
     // The user has switched between revolutions and state. Carry the engine's
     // hours over instead of starting again from zero, unless it already has an
     // entry of its own under the path that is monitored now.
@@ -267,7 +333,7 @@ module.exports = function createPlugin(app) {
         Object.assign(engine, { path });
       }
     });
-    return { stored, outdated };
+    return { stored, outdated, keepAs };
   }
 
   // Adds the time one entry counted to another entry for the same engine.
@@ -685,19 +751,18 @@ module.exports = function createPlugin(app) {
     ready = false;
     // This run's engines. After a stop, `engines` is a different object.
     const list = engines;
-    list.monitorPath = monitorPath;
+    Object.assign(list, { monitorPath, version });
     let outdated = false; // the file doesn't name this path yet
     // A restart must not read the file before the previous run has saved it.
     loaded = stopped
       .catch(() => {})
       .then(() => {
-        unreadable = false;
+        original = null;
         return readFile(enginesFile, 'utf-8');
       })
       .then((content) => {
         const file = parseStored(content, list.monitorPath);
-        unreadable = !file;
-        if (!file) return;
+        if (file.keepAs) original = { suffix: file.keepAs, keep: copyFile };
         mergeStored(list, file.stored);
         outdated = file.outdated;
       })
@@ -706,7 +771,7 @@ module.exports = function createPlugin(app) {
           app.debug('No engines file found, starting fresh');
         } else {
           app.debug(`Error reading engines file: ${error.message}`);
-          unreadable = true;
+          original = { suffix: DAMAGED, keep: rename };
         }
       })
       .then(() => {
@@ -733,7 +798,8 @@ module.exports = function createPlugin(app) {
         app.debug(`Write error: ${err.message}`);
         if (engines === list) scheduleDebouncedWrite();
         else unsaved.add(list); // stop() tries again
-      });
+      })
+      .then(findDamaged);
     // Nothing is saved or changed until the stored hours are in.
     writePromise = loaded;
     lastChange = loaded;
@@ -973,8 +1039,10 @@ module.exports = function createPlugin(app) {
         updateRate: staleAfterMs / MAX_STEP_PERIODS / 1000,
         mode: mode === 'day' || mode === 'night' ? mode : null,
         today: dayOf(new Date()),
+        damagedFile,
         engines: engines.paths.map(describeEngine),
       });
+      if (damagedFile) findDamaged(); // for the next time: is it still there?
     };
     access('readonly').get('/engines', whenLoaded(listEngines));
 

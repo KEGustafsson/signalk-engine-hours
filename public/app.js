@@ -390,7 +390,12 @@ async function refresh() {
     applyDisplay();
     render(data.engines);
     setLink('live', 'Live');
-    if (data.engines.length) {
+    if (data.damagedFile) {
+      showNotice(
+        'Check your engine hours',
+        `Not all of the stored hours could be read. Totals shown below may be missing or too low, and reminders may be gone. You can correct a total with Edit engine. The old file is kept as ${data.damagedFile} in the server’s settings folder, under plugin-config-data/signalk-engine-hours. This message disappears when that file is deleted.`,
+      );
+    } else if (data.engines.length) {
       $('notice').hidden = true;
     } else {
       showNotice(
