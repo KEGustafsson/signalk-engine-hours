@@ -32,6 +32,10 @@ module.exports = function createPlugin(app) {
   // Validates a SignalK propulsion path. Shared by the file loader and the
   // PUT endpoint so untrusted data cannot reach the persisted store / web UI.
   const VALID_PATH = /^propulsion\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_.]+$/;
+  // Every version stores an engine like this: first its path, then its name if it
+  // has one, then its total, which is complete if a comma follows.
+  const STORED_ENGINES =
+    /"path":"([^"]+)"(?:,(?:"name":"(?:[^"\\]|\\.)*",)?"runTime":(\d+(?:\.\d+)?),(?![\d.,]))?/g;
   // Upper bound on engines accepted in a single PUT — guards against unbounded
   // payloads exhausting memory / disk.
   const MAX_ENGINES = 64;
@@ -44,8 +48,6 @@ module.exports = function createPlugin(app) {
   // missed updates without counting a long data gap / forward clock jump as
   // continuous runtime.
   const MAX_STEP_PERIODS = 3;
-  // Marks the copy of a file whose hours couldn't all be read.
-  const DAMAGED = 'corrupt';
   // If the server doesn't take a report, try again after this long.
   const RETRY_MS = 60 * 1000;
   // Default minimum report interval (hours). Values are otherwise only
@@ -65,9 +67,7 @@ module.exports = function createPlugin(app) {
   // { suffix, copy }, or null if this version wrote it.
   let original = null;
   let saveFailed = false; // the last one, so the page can tell
-  // Name of a kept file whose hours couldn't all be read, for the page to tell.
-  // Undefined if it isn't known whether there is one.
-  let damagedFile = null;
+  let damagedFile = null; // name of the latest one that was kept, so the page can tell
   let started = false;
   let stopped = Promise.resolve(); // the previous run's last save
   let loaded = Promise.resolve(); // settles when the stored engines are in
@@ -107,12 +107,11 @@ module.exports = function createPlugin(app) {
   }
 
   // Stored hours are never replaced without keeping them: a file from another
-  // version, or one whose hours couldn't all be read, stays under another name.
-  // If that fails the save after it fails too, and the file stays as it is.
+  // version, or a damaged one, stays under another name. If that fails the save
+  // after it fails too, and the file stays as it is.
   async function keepOriginal() {
     if (!original) return;
     const { suffix, copy } = original;
-    const name = `engines.json.${suffix}-${Date.now()}`;
     let source = enginesFile;
     try {
       if (copy) {
@@ -120,39 +119,25 @@ module.exports = function createPlugin(app) {
         source = `${enginesFile}.tmp`;
         await copyFile(enginesFile, source);
       }
-      await rename(source, join(dirname(enginesFile), name));
-      if (suffix === DAMAGED) damagedFile = name;
+      await rename(source, `${enginesFile}.${suffix}-${Date.now()}`);
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
     original = null;
   }
 
-  // Looks for the latest such file. It counts until somebody moves it away.
+  // Looks for damaged files that were kept. They count until somebody moves them.
   async function findDamaged() {
-    const known = damagedFile;
-    let found = known || undefined;
-    try {
-      const names = await readdir(dirname(enginesFile));
-      const damaged = names.filter((name) =>
-        name.startsWith(`engines.json.${DAMAGED}-`),
-      );
-      found = damaged.sort().pop() || null;
-    } catch (err) {
-      app.debug(`Error reading the data folder: ${err.message}`);
-    }
-    if (damagedFile === known) damagedFile = found; // else one was just kept
+    const names = await readdir(dirname(enginesFile)).catch(() => []);
+    const damaged = names.filter((n) => n.startsWith('engines.json.corrupt-'));
+    damagedFile = damaged.sort().pop() || null;
   }
 
   async function save(data) {
     try {
       await keepOriginal();
       const tmpFile = `${enginesFile}.tmp`;
-      // The engines come last: a file that is cut off still says what was
-      // monitored.
-      const { paths, ...about } = data;
-      const content = JSON.stringify({ engines: { ...about, paths } });
-      await writeFile(tmpFile, content, 'utf-8');
+      await writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8');
       await rename(tmpFile, enginesFile);
       saveFailed = false;
     } catch (err) {
@@ -218,10 +203,6 @@ module.exports = function createPlugin(app) {
     return isDuration(val) ? val : fallback;
   }
 
-  // Also reads a number that was stored as text.
-  const toNumber = (val) =>
-    typeof val === 'string' && val.trim() ? Number(val) : val;
-
   // Every trip has an id. A reset names the trip it ends, so a late or repeated
   // request can't end a newer one. Anything else that sets the trip counter
   // starts a new trip too.
@@ -232,7 +213,7 @@ module.exports = function createPlugin(app) {
   });
 
   function loadTrip(p) {
-    const trip = newTrip(sanitizeNumber(toNumber(p.runTimeTrip), 0));
+    const trip = newTrip(sanitizeNumber(p.runTimeTrip, 0));
     if (typeof p.tripId === 'string' && p.tripId) trip.tripId = p.tripId;
     const last = p.lastTrip;
     if (
@@ -254,89 +235,31 @@ module.exports = function createPlugin(app) {
     return service ? { removalId, service, revision, removedAt } : null;
   }
 
-  function parseJson(text) {
-    try {
-      return JSON.parse(text);
-    } catch (err) {
-      return null;
-    }
-  }
+  const isEngine = (p) =>
+    p &&
+    typeof p.path === 'string' &&
+    VALID_PATH.test(p.path) &&
+    isDuration(p.runTime);
 
-  // Reads the object that starts at `start`, up to the first damage. What comes
-  // after that isn't used, because it may belong to the next engine already.
-  // `whole` tells whether nothing is damaged.
-  function readObject(content, start) {
-    const open = []; // what would close the brackets that are open, innermost first
-    const parts = []; // every place where a value ends
-    let inText = false;
-    let i = start;
-    for (; i < content.length && (i === start || open.length); i += 1) {
-      const char = content[i];
-      if (char === '\\') i += 1;
-      else if (char === '"') inText = !inText;
-      else if (!inText && char === '{') open.unshift('}');
-      else if (!inText && char === '[') open.unshift(']');
-      else if (!inText && '}]'.includes(char)) open.shift();
-      else if (
-        !inText &&
-        char === ',' &&
-        // No version writes a comma in front of a digit: that is in a number.
-        !/^\s*[\d.,]/.test(content.slice(i + 1))
-      ) {
-        parts.push({ end: i, closing: open.join('') });
+  // Reads the content of engines.json. If it is damaged, for example after a power
+  // failure, only the totals are read. One that isn't complete counts as 0.
+  function readContent(content) {
+    try {
+      const { engines: data } = JSON.parse(content);
+      if (data && Array.isArray(data.paths) && data.paths.every(isEngine)) {
+        return data;
       }
-    }
-    // A number at the very end of the file may be cut off.
-    const all = content.slice(start, i);
-    const value = !/[\d.eE+-]\s*$/.test(all) && parseJson(all + open.join(''));
-    if (value) return { value, whole: !open.length };
-    // If it can be read up to one place, it can be read up to all those before.
-    const upTo = ({ end, closing }) =>
-      parseJson(content.slice(start, end) + closing);
-    let readable = 0;
-    let unreadable = parts.length + 1;
-    while (unreadable - readable > 1) {
-      const middle = Math.floor((readable + unreadable) / 2);
-      if (upTo(parts[middle - 1])) readable = middle;
-      else unreadable = middle;
-    }
-    return { value: readable ? upTo(parts[readable - 1]) : null, whole: false };
-  }
-
-  // Reads what is left in a file that isn't valid JSON any more, for example cut
-  // off by a power failure, or edited by hand and left with a comma too many.
-  function salvage(content) {
-    const text = content.replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g, (part) =>
-      part === ',' ? '' : part,
-    );
-    // Only where a key follows: a brace in a name isn't the start of an object.
-    const objects = Array.from(
-      text.matchAll(/{(?=\s*"(?:[^"\\]|\\.)*"\s*:)/g),
-      ({ index }) => readObject(text, index),
-    );
-    // Everything is there, and remains of an older file follow. Those could bring
-    // back an engine that was removed.
-    const [file] = objects;
-    const list = (file && file.value && file.value.engines) || {};
-    if (Array.isArray(list.paths) && file.whole) return list;
-    // Otherwise each engine on its own.
-    return {
-      ...list,
-      paths: objects
-        .map(({ value }) => value)
-        .filter((item) => item && typeof item.path === 'string'),
-    };
-  }
-
-  function parseFile(content) {
-    try {
-      const { engines: data } = JSON.parse(content) || {};
-      if (data && Array.isArray(data.paths)) return data;
       app.debug('Invalid data structure in engines.json');
     } catch (parseError) {
       app.debug(`Error parsing engines.json: ${parseError.message}`);
     }
-    return { ...salvage(content), damaged: true };
+    const found = content.replace(/\s/g, '').matchAll(STORED_ENGINES);
+    const paths = Array.from(found, ([, path, runTime]) => ({
+      path,
+      runTime: Number(runTime),
+    })).filter(({ path }) => VALID_PATH.test(path));
+    // What was monitored isn't known. With null, they go to the current path.
+    return { paths, monitorPath: null, damaged: true };
   }
 
   // Reads the stored engines. Also returns whether the file is to be saved again
@@ -344,62 +267,32 @@ module.exports = function createPlugin(app) {
   // `monitored` is the path of the run that loads them: by now, another run with
   // other settings may have started.
   function parseStored(content, monitored) {
-    const data = parseFile(content);
-    let { damaged = false } = data;
+    const data = readContent(content);
     const stored = data.paths
-      // Drop entries whose path doesn't match the propulsion format — an
-      // untrusted/corrupt path must not reach GET /hours or the UI.
-      .filter((p) => {
-        const ok = p && typeof p.path === 'string' && VALID_PATH.test(p.path);
-        if (!ok) {
-          damaged = true;
-          app.debug(
-            `Skipping engine with invalid path: ${JSON.stringify(p && p.path)}`,
-          );
-        }
-        return ok;
-      })
-      .map((p) => {
-        const runTime = toNumber(p.runTime);
-        // The oldest versions had no trip.
-        const trip = p.runTimeTrip === undefined ? 0 : toNumber(p.runTimeTrip);
-        const services = loadServices(p.services);
-        const lost =
-          p.services &&
-          !(Array.isArray(p.services) && p.services.length === services.length);
-        if (lost || !isDuration(runTime) || !isDuration(trip)) damaged = true;
-        return {
-          path: p.path,
-          name: cleanName(p.name),
-          runTime: sanitizeNumber(runTime, 0),
-          ...loadTrip(p),
-          revision: typeof p.revision === 'string' ? p.revision : newId(),
-          running: false, // intentionally non-durable: prevents phantom time accrual across restarts
-          time: Number.isFinite(Date.parse(p.time))
-            ? p.time
-            : new Date().toISOString(),
-          services,
-          removed: loadRemoved(p.removed),
-          // Below zero after a correction to less than what was counted.
-          startTotal: Number.isFinite(p.startTotal) ? p.startTotal : undefined,
-        };
-      })
-      // One entry per path: the one with the most hours, so none are lost.
-      .filter((p, i, all) => {
-        const twins = all.filter((q) => q.path === p.path);
-        if (twins.length > 1) damaged = true;
-        const most = Math.max(...twins.map((q) => q.runTime));
-        return p === twins.find((q) => q.runTime === most);
-      });
+      // One entry per path; the first wins, as it did when looking them up.
+      .filter((p, i, all) => all.findIndex((q) => q.path === p.path) === i)
+      .map((p) => ({
+        path: p.path,
+        name: cleanName(p.name),
+        runTime: sanitizeNumber(p.runTime, 0),
+        ...loadTrip(p),
+        revision: typeof p.revision === 'string' ? p.revision : newId(),
+        running: false, // intentionally non-durable: prevents phantom time accrual across restarts
+        time: Number.isFinite(Date.parse(p.time))
+          ? p.time
+          : new Date().toISOString(),
+        services: loadServices(p.services),
+        removed: loadRemoved(p.removed),
+        // Below zero after a correction to less than what was counted.
+        startTotal: Number.isFinite(p.startTotal) ? p.startTotal : undefined,
+      }));
     let keepAs = null;
-    if (damaged) keepAs = DAMAGED;
+    if (data.damaged) keepAs = 'corrupt';
     else if (data.version !== version) keepAs = 'backup';
     // Only after switching: an engine that was removed must stay removed. Files
     // from before 1.8 don't say what was monitored, so nothing is known to have
-    // changed. If it isn't known because the file is damaged, an engine too many
-    // is better than hours that are left behind. The path is added to the file
-    // right after loading.
-    const { monitorPath: last = damaged ? null : monitored } = data;
+    // changed. The path is added to the file right after loading.
+    const { monitorPath: last = monitored } = data;
     const outdated = data.monitorPath !== monitored || keepAs !== null;
     if (last === monitored) return { stored, outdated, keepAs };
     // The user has switched between revolutions and state. Carry the engine's
@@ -651,7 +544,7 @@ module.exports = function createPlugin(app) {
       // The hours left stay the same, less what it has run since it took over.
       const { startTotal = to.runTime } = to;
       const move = (services) =>
-        shiftServices(services, from.runTime, startTotal);
+        shiftServices(services, startTotal - from.runTime);
       const revision = newId();
       Object.assign(to, {
         services: move(from.services),
@@ -842,7 +735,7 @@ module.exports = function createPlugin(app) {
       .catch(() => {})
       .then(() => {
         original = null;
-        saveFailed = false; // what couldn't be saved is gone
+        saveFailed = false;
         return readFile(enginesFile, 'utf-8');
       })
       .then((content) => {
@@ -856,7 +749,7 @@ module.exports = function createPlugin(app) {
           app.debug('No engines file found, starting fresh');
         } else {
           app.debug(`Error reading engines file: ${error.message}`);
-          original = { suffix: DAMAGED, copy: false };
+          original = { suffix: 'corrupt', copy: false };
         }
       })
       .then(() => {
@@ -1124,13 +1017,12 @@ module.exports = function createPlugin(app) {
         updateRate: staleAfterMs / MAX_STEP_PERIODS / 1000,
         mode: mode === 'day' || mode === 'night' ? mode : null,
         today: dayOf(new Date()),
-        damagedFile: damagedFile || null,
+        damagedFile,
         // Also while the old file couldn't be kept: nothing is saved over it.
         savingBlocked: saveFailed || original !== null,
         engines: engines.paths.map(describeEngine),
       });
-      // For the next time: is it still there?
-      if (damagedFile !== null) findDamaged();
+      findDamaged(); // for the next time: it may have been moved
     };
     access('readonly').get('/engines', whenLoaded(listEngines));
 
@@ -1253,8 +1145,7 @@ module.exports = function createPlugin(app) {
         if (has('runTime')) {
           changes.services = shiftServices(
             engine.services,
-            engine.runTime,
-            body.runTime,
+            body.runTime - engine.runTime,
           );
         }
         if (has('runTime')) changes.runTime = body.runTime;
@@ -1497,8 +1388,7 @@ module.exports = function createPlugin(app) {
                 revision: newId(),
                 services: shiftServices(
                   engine.services,
-                  engine.runTime,
-                  runTime,
+                  runTime - engine.runTime,
                 ),
                 ...('name' in p ? { name: cleanName(p.name) } : {}),
               });

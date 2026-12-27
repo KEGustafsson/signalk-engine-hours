@@ -72,7 +72,7 @@ An engine can be stored twice, by its revolutions and by its state, if the detec
 Stored hours are never overwritten without keeping them. All files are in `plugin-config-data/signalk-engine-hours` in the server's settings folder:
 
 - `engines.json.backup-<time>` is the file as it was before an update. To go back to it, stop the server, copy the current `engines.json` to another name, and then copy the backup over it. Keep the copy of the current file: only that one has what was counted since the update. If you have changed how engines are detected since then, change that back first.
-- `engines.json.corrupt-<time>` is a file that couldn't be read completely, for example after a power failure. The plugin uses the totals it can still read, and the page asks you to check them. Open the file in a text editor to see what else is in it, and correct the totals with **Edit engine**. The file has them as `runTime` in seconds, and the page takes hours, so divide by 3600.
+- `engines.json.corrupt-<time>` is a file that was damaged, for example by a power failure. The plugin uses the totals it can still read, and the page asks you to check them. Names, trip hours and reminders have to be entered again. Open the file in a text editor to see what is in it, and correct the totals with **Edit engine**. The file has them as `runTime` in seconds, and the page takes hours, so divide by 3600.
 
 If such a copy can't be made, nothing is saved. The page says so whenever hours can't be saved.
 

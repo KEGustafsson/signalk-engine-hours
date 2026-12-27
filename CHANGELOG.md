@@ -23,7 +23,6 @@
 - fix: a damaged `engines.json` no longer sets every engine to 0. Totals that can
   still be read are used, the file is kept as `engines.json.corrupt-<time>`, and
   the page says so. It also says so when hours can't be saved
-- fix: of two entries for the same engine, the one with the most hours stays
 
 ## 1.7.0
 

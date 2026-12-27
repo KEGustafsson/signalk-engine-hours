@@ -398,7 +398,7 @@ async function refresh() {
     } else if (data.damagedFile) {
       showNotice(
         'Check your engine hours',
-        `Not all of the stored hours could be read. Totals shown below may be missing or too low, and reminders may be gone. You can correct a total with Edit engine. The old file is kept as ${data.damagedFile} in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Once your hours are right, move it somewhere else to hide this message.`,
+        `The file with your hours was damaged. Only totals can be read from it, and some may be missing or 0. You can correct them with Edit engine. Names, trip hours and reminders have to be entered again. The old file is kept as ${data.damagedFile} in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Once your hours are right, move it somewhere else to hide this message.`,
       );
     } else if (data.engines.length) {
       $('notice').hidden = true;
