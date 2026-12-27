@@ -69,7 +69,12 @@ An engine can be stored twice, by its revolutions and by its state, if the detec
 
 `PUT /hours` replaces the whole list with what is sent, so it is only safe while no engine runs: hours counted since the list was read are overwritten, and engines that are not in it are removed. Engines with reminders stay, because the list doesn't show those: remove them with `DELETE`. It sets names and hours. Whether and when a known engine ran comes from the engine alone, so its `running` and `time` are ignored. A trip value other than the current one starts a new trip and ends the undo. To change one engine or value, use `PATCH`.
 
-Stored hours are never overwritten without keeping them. After every update, the plugin copies the file with your hours as it was to `engines.json.backup-<time>` before it saves anything. If that file is damaged, for example by a power failure, the plugin reads every total that is still complete, keeps the file as `engines.json.corrupt-<time>`, and the page asks you to check your hours. To go back to a kept file, stop the server and put it in the place of `engines.json`. All of them are in `plugin-config-data/signalk-engine-hours` in the server's settings folder.
+Stored hours are never overwritten without keeping them. All files are in `plugin-config-data/signalk-engine-hours` in the server's settings folder:
+
+- `engines.json.backup-<time>` is the file as it was before an update. To go back to it, stop the server, rename the current `engines.json`, and give the backup that name. Don't delete the renamed file: only that one has what was counted since the update.
+- `engines.json.corrupt-<time>` is a file that couldn't be read completely, for example after a power failure. The plugin uses every total that is still complete, and the page asks you to check them. Open the file in a text editor to see what else is in it, and correct the totals with **Edit engine**. `runTime` is in seconds.
+
+If such a copy can't be made, nothing is saved, and the page says so.
 
 When upgrading from 1.7.0 or older, let the plugin start once before changing how it detects engines. Older files don't say which path the hours belong to; the first start adds that, and from then on hours follow the setting.
 

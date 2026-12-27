@@ -390,14 +390,15 @@ async function refresh() {
     applyDisplay();
     render(data.engines);
     setLink('live', 'Live');
-    if (data.damagedFile) {
-      const kept =
-        data.damagedFile === 'engines.json'
-          ? 'The old file couldn’t be copied, for example because the disk is full. Nothing is saved until that works, so it isn’t overwritten.'
-          : `The old file is kept as ${data.damagedFile} in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Once your hours are right, move it somewhere else to hide this message.`;
+    if (data.savingBlocked) {
+      showNotice(
+        'Your engine hours aren’t being saved',
+        'The plugin first has to keep a copy of the old file with your hours, and that doesn’t work. The disk may be full, or the file can’t be read. The old file stays as it is, but hours counted now are lost if the server restarts. Look at engines.json in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Saving starts by itself once this is solved.',
+      );
+    } else if (data.damagedFile) {
       showNotice(
         'Check your engine hours',
-        `Not all of the stored hours could be read. Totals shown below may be missing or too low, and reminders may be gone. You can correct a total with Edit engine. ${kept}`,
+        `Not all of the stored hours could be read. Totals shown below may be missing or too low, and reminders may be gone. You can correct a total with Edit engine. The old file is kept as ${data.damagedFile} in the server’s settings folder, under plugin-config-data/signalk-engine-hours. Once your hours are right, move it somewhere else to hide this message.`,
       );
     } else if (data.engines.length) {
       $('notice').hidden = true;

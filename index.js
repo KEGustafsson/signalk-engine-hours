@@ -64,7 +64,8 @@ module.exports = function createPlugin(app) {
   // How to keep engines.json as it is before the first save replaces it:
   // { suffix, keep }, or null if this version wrote it.
   let original = null;
-  // Name of a kept file whose hours couldn't all be read. The page tells.
+  // Name of a kept file whose hours couldn't all be read, for the page to tell.
+  // Undefined if it isn't known whether there is one.
   let damagedFile = null;
   let started = false;
   let stopped = Promise.resolve(); // the previous run's last save
@@ -123,19 +124,17 @@ module.exports = function createPlugin(app) {
   // Looks for the latest such file. It counts until somebody moves it away.
   async function findDamaged() {
     const known = damagedFile;
+    let found = known || undefined;
     try {
       const names = await readdir(dirname(enginesFile));
-      if (damagedFile !== known) return; // kept a moment ago
-      damagedFile =
-        names
-          .filter((name) => name.startsWith(`engines.json.${DAMAGED}-`))
-          .sort()
-          .pop() || null;
+      const damaged = names.filter((name) =>
+        name.startsWith(`engines.json.${DAMAGED}-`),
+      );
+      found = damaged.sort().pop() || null;
     } catch (err) {
       app.debug(`Error reading the data folder: ${err.message}`);
     }
-    // It couldn't be kept yet, so nothing was saved over it either.
-    if (original && original.suffix === DAMAGED) damagedFile = 'engines.json';
+    if (damagedFile === known) damagedFile = found; // else one was just kept
   }
 
   async function save(data) {
@@ -1069,10 +1068,13 @@ module.exports = function createPlugin(app) {
         updateRate: staleAfterMs / MAX_STEP_PERIODS / 1000,
         mode: mode === 'day' || mode === 'night' ? mode : null,
         today: dayOf(new Date()),
-        damagedFile,
+        damagedFile: damagedFile || null,
+        // The old file couldn't be kept, so nothing is saved over it.
+        savingBlocked: original !== null,
         engines: engines.paths.map(describeEngine),
       });
-      if (damagedFile) findDamaged(); // for the next time: is it still there?
+      // For the next time: is it still there?
+      if (damagedFile !== null) findDamaged();
     };
     access('readonly').get('/engines', whenLoaded(listEngines));
 

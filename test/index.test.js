@@ -3169,22 +3169,43 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal((await kept('backup')).length, 1);
     });
 
-    it('replaces nothing if the old file cannot be kept', async function () {
-      const copy = sinon.stub(fs, 'copyFile').rejects(new Error('disk full'));
+    // Loads the plugin with a function of fs/promises replaced by a stub.
+    function stubFile(name) {
+      const stub = sinon.stub(fs, name);
+      const original = (...args) => stub.wrappedMethod.apply(fs, args);
       delete require.cache[require.resolve('../index')];
       // eslint-disable-next-line global-require
       plugin = require('../index')(app);
       plugin.registerWithRouter(fakeRouter(routes));
-      try {
-        await startWith(stored);
-        assert.deepEqual(await hours(), totals);
-        await assert.rejects(plugin.stop(), /disk full/);
-      } finally {
-        copy.restore();
-        delete require.cache[require.resolve('../index')];
-      }
+      return { stub, works: () => stub.callsFake(original) };
+    }
+
+    afterEach(function () {
+      sinon.restore();
+      delete require.cache[require.resolve('../index')];
+    });
+
+    it('replaces nothing if the old file cannot be kept', async function () {
+      stubFile('copyFile').stub.rejects(new Error('disk full'));
+      await startWith(stored);
+      assert.deepEqual(await hours(), totals);
+      const { savingBlocked, damagedFile } = await shown();
+      assert.deepEqual([savingBlocked, damagedFile], [true, null]);
+      await assert.rejects(plugin.stop(), /disk full/);
       const file = path.join(tmpDir, 'engines.json');
       assert.equal(await fs.readFile(file, 'utf-8'), stored);
+    });
+
+    it('looks again for a damaged file if that failed', async function () {
+      await fs.writeFile(path.join(tmpDir, 'engines.json.corrupt-1'), '');
+      const { stub, works } = stubFile('readdir');
+      stub.rejects(new Error('too many open files'));
+      await start(defaultOptions);
+      assert.equal((await shown()).damagedFile, null);
+      works();
+      await shown();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal((await shown()).damagedFile, 'engines.json.corrupt-1');
     });
 
     const damaged = {
@@ -3271,35 +3292,24 @@ describe('signalk-engine-hours plugin', function () {
     });
 
     it('names the kept file as soon as it could be kept', async function () {
-      const copy = sinon.stub(fs, 'copyFile').rejects(new Error('disk full'));
-      delete require.cache[require.resolve('../index')];
-      // eslint-disable-next-line global-require
-      plugin = require('../index')(app);
-      plugin.registerWithRouter(fakeRouter(routes));
-      try {
-        await startWith(stored.slice(0, -20));
-        assert.deepEqual(await hours(), totals);
-        // Not kept yet, so nothing was saved over it.
-        const { damagedFile, engines } = await shown();
-        assert.equal(damagedFile, 'engines.json');
-        copy.callsFake(copy.wrappedMethod);
-        const { revision } = engines[0];
-        await new Promise((json) => {
-          routes['PATCH /engines/:path'](
-            {
-              params: { path: PORT },
-              query: { revision },
-              body: { name: 'P' },
-            },
-            { json, status: () => ({ json }) },
-          );
-        });
-        assert.match((await shown()).damagedFile, /^engines\.json\.corrupt-/);
-      } finally {
-        copy.restore();
-        delete require.cache[require.resolve('../index')];
-      }
-      assert.deepEqual(await kept('corrupt'), [stored.slice(0, -20)]);
+      const { stub, works } = stubFile('copyFile');
+      stub.rejects(new Error('disk full'));
+      const content = stored.slice(0, -20);
+      await startWith(content);
+      const before = await shown();
+      assert.equal(before.savingBlocked, true);
+      works();
+      const { revision } = before.engines[0];
+      await new Promise((json) => {
+        routes['PATCH /engines/:path'](
+          { params: { path: PORT }, query: { revision }, body: { name: 'P' } },
+          { json, status: () => ({ json }) },
+        );
+      });
+      const after = await shown();
+      assert.equal(after.savingBlocked, false);
+      assert.match(after.damagedFile, /^engines\.json\.corrupt-/);
+      assert.deepEqual(await kept('corrupt'), [content]);
     });
 
     it('tells if the file is empty', async function () {
