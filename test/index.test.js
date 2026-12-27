@@ -3426,6 +3426,23 @@ describe('signalk-engine-hours plugin', function () {
       });
     });
 
+    it('moves hours from a damaged file to a new setting too', async function () {
+      await startWith(stored);
+      await plugin.stop();
+      const file = path.join(tmpDir, 'engines.json');
+      const content = await fs.readFile(file, 'utf-8');
+      await fs.writeFile(file, content.slice(0, -20));
+      await start({ ...defaultOptions, monitorPath: 'propulsion.*.state' });
+      const { engines } = await shown();
+      assert.deepEqual(
+        engines.map((e) => [e.path, e.runTime]),
+        [
+          ['propulsion.port.state', totals[0]],
+          ['propulsion.stbd.state', totals[1]],
+        ],
+      );
+    });
+
     // Every third place, because all of them take long on a slow disk.
     it('never reads a wrong total, wherever a file was cut off', async function () {
       this.timeout(20000);

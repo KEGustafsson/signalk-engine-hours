@@ -148,7 +148,11 @@ module.exports = function createPlugin(app) {
     try {
       await keepOriginal();
       const tmpFile = `${enginesFile}.tmp`;
-      await writeFile(tmpFile, JSON.stringify({ engines: data }), 'utf-8');
+      // The engines come last: a file that is cut off still says what was
+      // monitored.
+      const { paths, ...about } = data;
+      const content = JSON.stringify({ engines: { ...about, paths } });
+      await writeFile(tmpFile, content, 'utf-8');
       await rename(tmpFile, enginesFile);
       saveFailed = false;
     } catch (err) {
@@ -313,10 +317,11 @@ module.exports = function createPlugin(app) {
     // Everything is there, and remains of an older file follow. Those could bring
     // back an engine that was removed.
     const [file] = objects;
-    const list = file && file.whole && file.value && file.value.engines;
-    if (list && Array.isArray(list.paths)) return list;
+    const list = (file && file.value && file.value.engines) || {};
+    if (Array.isArray(list.paths) && file.whole) return list;
     // Otherwise each engine on its own.
     return {
+      ...list,
       paths: objects
         .map(({ value }) => value)
         .filter((item) => item && typeof item.path === 'string'),
