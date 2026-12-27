@@ -277,7 +277,7 @@ module.exports = function createPlugin(app) {
         !inText &&
         char === ',' &&
         // No version writes a comma in front of a digit: that is in a number.
-        !/^\s*[\d.,]/.test(content.slice(i + 1, i + 9))
+        !/^\s*[\d.,]/.test(content.slice(i + 1))
       ) {
         parts.push({ end: i, closing: open.join('') });
       }

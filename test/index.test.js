@@ -3147,6 +3147,16 @@ describe('signalk-engine-hours plugin', function () {
         routes['GET /engines']({}, { json });
       });
     const hours = async () => (await shown()).engines.map((e) => e.runTime);
+    // The folder is read after the answer. So ask again, for up to 5 seconds.
+    async function showsDamaged(expected, tries = 500) {
+      const { damagedFile } = await shown();
+      if (damagedFile === expected || !tries) {
+        assert.equal(damagedFile, expected);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      await showsDamaged(expected, tries - 1);
+    }
     // The content of the files kept next to engines.json, by their kind.
     async function kept(kind) {
       const names = await fs.readdir(tmpDir);
@@ -3317,9 +3327,7 @@ describe('signalk-engine-hours plugin', function () {
       await start(defaultOptions);
       assert.equal((await shown()).damagedFile, null);
       works();
-      await shown();
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal((await shown()).damagedFile, 'engines.json.corrupt-1');
+      await showsDamaged('engines.json.corrupt-1');
     });
 
     const damaged = {
@@ -3371,6 +3379,10 @@ describe('signalk-engine-hours plugin', function () {
         stored.replace('4454280.5', '44,54280.5'),
         [0, totals[1]],
       ],
+      'has a comma and a gap in a total': [
+        stored.replace('4454280.5', `44,${' '.repeat(20)}280.5`),
+        [0, totals[1]],
+      ],
       'has an engine as text': [
         JSON.stringify({
           engines: {
@@ -3410,9 +3422,7 @@ describe('signalk-engine-hours plugin', function () {
         assert.deepEqual(await hours(), expected);
         assert.equal((await shown()).damagedFile, damagedFile);
         await fs.rm(path.join(tmpDir, damagedFile));
-        await shown();
-        await new Promise((r) => setTimeout(r, 20));
-        assert.equal((await shown()).damagedFile, null);
+        await showsDamaged(null);
       });
     });
 
