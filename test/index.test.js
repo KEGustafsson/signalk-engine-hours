@@ -3276,7 +3276,7 @@ describe('signalk-engine-hours plugin', function () {
         ...oil,
         id: `oil-${i}`,
       }));
-      const paths = Array.from({ length: 32 }, (_, i) => ({
+      const paths = Array.from({ length: 200 }, (_, i) => ({
         ...entries[0],
         path: `propulsion.e${i}.revolutions`,
         services,
@@ -3284,10 +3284,10 @@ describe('signalk-engine-hours plugin', function () {
       const content = JSON.stringify({ engines: { paths } });
       const before = Date.now();
       await startWith(content.slice(0, -3));
-      assert.ok(Date.now() - before < 2000);
+      assert.ok(Date.now() - before < 3000);
       const { engines } = await shown();
-      assert.equal(engines.length, 32);
-      assert.equal(engines[31].services.length, 20);
+      assert.equal(engines.length, 200);
+      assert.equal(engines[199].services.length, 20);
     });
 
     it('looks again for a damaged file if that failed', async function () {
@@ -3382,6 +3382,7 @@ describe('signalk-engine-hours plugin', function () {
     const unreadable = {
       'is incomplete': [{ id: 'oil' }],
       'is not in a list': { ...oil, doneOn: '2026-05-10' },
+      'looks like an empty list': { ...oil, length: 0 },
     };
     Object.entries(unreadable).forEach(([name, services]) => {
       it(`keeps the file if a reminder in it ${name}`, async function () {

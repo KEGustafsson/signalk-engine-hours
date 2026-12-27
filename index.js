@@ -287,7 +287,8 @@ module.exports = function createPlugin(app) {
     const text = content.replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g, (part) =>
       part === ',' ? '' : part,
     );
-    return Array.from(text.matchAll(/{(?=\s*")/g), ({ index }) =>
+    // Only where a key follows: a brace in a name isn't the start of an object.
+    return Array.from(text.matchAll(/{(?=\s*"[^"\\]*"\s*:)/g), ({ index }) =>
       readObject(text, index),
     ).filter((item) => item && typeof item.path === 'string');
   }
@@ -329,8 +330,9 @@ module.exports = function createPlugin(app) {
         // The oldest versions had no trip.
         const trip = p.runTimeTrip === undefined ? 0 : toNumber(p.runTimeTrip);
         const services = loadServices(p.services);
-        // Also if it isn't a list at all.
-        const lost = p.services && services.length !== p.services.length;
+        const lost =
+          p.services &&
+          !(Array.isArray(p.services) && p.services.length === services.length);
         if (lost || !isDuration(runTime) || !isDuration(trip)) damaged = true;
         return {
           path: p.path,
