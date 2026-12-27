@@ -262,7 +262,7 @@ module.exports = function createPlugin(app) {
   // whether all of it is.
   function readObject(content, start) {
     const open = []; // what would close the brackets that are open, innermost first
-    const parts = []; // every place where a value ends and another one follows
+    const parts = []; // every place where a value ends
     let inText = false;
     let i = start;
     for (; i < content.length && (i === start || open.length); i += 1) {
@@ -275,7 +275,8 @@ module.exports = function createPlugin(app) {
       else if (
         !inText &&
         char === ',' &&
-        /^\s*(?:["{[]|$)/.test(content.slice(i + 1, i + 9))
+        // No version writes a comma in front of a digit: that is in a number.
+        !/^\s*[\d.,]/.test(content.slice(i + 1, i + 9))
       ) {
         parts.push({ end: i, closing: open.join('') });
       }
@@ -340,15 +341,14 @@ module.exports = function createPlugin(app) {
     const data = parseFile(content);
     let { damaged = false } = data;
     const stored = data.paths
-      .filter((p) => p && typeof p === 'object')
       // Drop entries whose path doesn't match the propulsion format — an
       // untrusted/corrupt path must not reach GET /hours or the UI.
       .filter((p) => {
-        const ok = typeof p.path === 'string' && VALID_PATH.test(p.path);
+        const ok = p && typeof p.path === 'string' && VALID_PATH.test(p.path);
         if (!ok) {
           damaged = true;
           app.debug(
-            `Skipping engine with invalid path: ${JSON.stringify(p.path)}`,
+            `Skipping engine with invalid path: ${JSON.stringify(p && p.path)}`,
           );
         }
         return ok;
@@ -834,6 +834,7 @@ module.exports = function createPlugin(app) {
       .catch(() => {})
       .then(() => {
         original = null;
+        saveFailed = false; // what couldn't be saved is gone
         return readFile(enginesFile, 'utf-8');
       })
       .then((content) => {

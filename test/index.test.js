@@ -3268,6 +3268,22 @@ describe('signalk-engine-hours plugin', function () {
       assert.equal((await shown()).savingBlocked, false);
     });
 
+    it('starts without the warning if the last save failed', async function () {
+      const { stub, original, works } = stubFile('writeFile');
+      const { monitorPath } = defaultOptions;
+      const content = JSON.stringify({
+        engines: { paths: entries, monitorPath, version },
+      });
+      await original(path.join(tmpDir, 'engines.json'), content);
+      await start(defaultOptions);
+      stub.rejects(new Error('disk full'));
+      deltaCallback(makeDelta(PORT, 100, ts(0)));
+      await assert.rejects(plugin.stop(), /disk full/);
+      works();
+      await start(defaultOptions);
+      assert.equal((await shown()).savingBlocked, false);
+    });
+
     it('is not held up by braces in names', async function () {
       const name = '{'.repeat(40);
       const oil = {
@@ -3346,6 +3362,24 @@ describe('signalk-engine-hours plugin', function () {
       'was cut off and has an escaped key': [
         stored.replace('"path"', '"\\u0070ath"').slice(0, -1),
         totals,
+      ],
+      'is damaged right behind a total': [
+        stored.replace('4454280.5,', '4454280.5,\0'),
+        totals,
+      ],
+      'has a comma in a total': [
+        stored.replace('4454280.5', '44,54280.5'),
+        [0, totals[1]],
+      ],
+      'has an engine as text': [
+        JSON.stringify({
+          engines: {
+            version,
+            monitorPath: defaultOptions.monitorPath,
+            paths: [entries[0], JSON.stringify(entries[1])],
+          },
+        }),
+        [totals[0]],
       ],
       'is damaged behind a total': [stored.replace('7200,', '72\0\0"'), totals],
       'is damaged in the middle': [
